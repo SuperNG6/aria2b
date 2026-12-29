@@ -11,7 +11,7 @@ const os = require('node:os')
 const path = require('node:path')
 const { spawnSync } = require('node:child_process')
 
-const APP = path.resolve(__dirname, '..', 'app.js')
+const { program, prefix, rust } = require('./program.js')
 
 // 只用 sh 内建命令：PATH 只包含假命令目录，不能依赖 basename 等外部命令
 const FAKE_COMMAND = `#!/bin/sh
@@ -43,7 +43,7 @@ function startWithFakeCommands(t, mode, commands) {
         fs.writeFileSync(path.join(bin, name), FAKE_COMMAND, { mode: 0o755 })
     }
     // HOME / cwd 指向空目录，避免读到本机真实的 aria2.conf；RPC 指向关闭的端口
-    const r = spawnSync(process.execPath, [APP, '-u', 'http://127.0.0.1:1/jsonrpc'], {
+    const r = spawnSync(program, [...prefix, '-u', 'http://127.0.0.1:1/jsonrpc'], {
         cwd: dir,
         env: { PATH: bin, HOME: dir, HIDE_TIME_PREFIX: '1', SIM_MODE: mode },
         encoding: 'utf8',
@@ -76,7 +76,8 @@ test('启动日志: 内核不支持 nft、已装 iptables-legacy（如群晖）�
 test('启动日志: 镜像没装 iptables-legacy → 暂停扫描，安装建议只出现一次', (t) => {
     const { out } = startWithFakeCommands(t, 'synology', ['iptables', 'ip6tables', 'ipset'])
     assert.match(out, /原因：IPv4 防火墙不可用：当前内核不支持默认 iptables 使用的 nft 后端，镜像里也没有 iptables-legacy/)
-    assert.match(out, /处理：在 Dockerfile 增加 `apk add --no-cache iptables iptables-legacy ipset nodejs` 后重启容器/)
+    const packages = rust ? 'iptables iptables-legacy ipset' : 'iptables iptables-legacy ipset nodejs'
+    assert.ok(out.includes('处理：在 Dockerfile 增加 `apk add --no-cache ' + packages + '` 后重启容器'))
     assert.equal(out.match(/apk add/g).length, 1)
     assert.doesNotMatch(out, /aria2b 已启动/)
 })
