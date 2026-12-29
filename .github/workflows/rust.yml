@@ -1,0 +1,66 @@
+name: Rust
+
+on:
+  push:
+    branches: [rust]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Check Rust sources with the pinned toolchain
+        run: |
+          image=$(sed -n 's/^ARG RUST_IMAGE=//p' Dockerfile)
+          docker run --rm -v "$PWD:/work" -w /work "$image" sh -ec '
+            rustup component add rustfmt clippy
+            cargo fmt --all --check
+            cargo clippy --locked --all-targets -- -D warnings
+            cargo test --locked
+          '
+
+  musl:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            arch: amd64
+          - platform: linux/arm64
+            arch: arm64
+          - platform: linux/arm/v7
+            arch: armv7
+    steps:
+      - uses: actions/checkout@v6
+      - name: Build and test static Linux binary
+        run: |
+          docker buildx build --platform "${{ matrix.platform }}" \
+            --build-arg RUN_TESTS=1 --output type=local,dest=dist .
+          (cd dist && sha256sum -c aria2b-linux-${{ matrix.arch }}.sha256)
+      - uses: actions/setup-node@v6
+        if: matrix.arch == 'amd64'
+        with:
+          node-version: 24
+      - name: Compare with v2 and verify startup, RPC, TLS and shutdown
+        if: matrix.arch == 'amd64'
+        env:
+          ARIA2B_TEST_BIN: dist/aria2b-linux-amd64
+        run: node --test test/cli.test.js test/startup.test.js test/rust/daemon.test.js
+      - name: Verify Alpine without Node.js
+        if: matrix.arch == 'amd64'
+        run: |
+          docker run --rm --network none -v "$PWD/dist:/dist:ro" alpine:3.25 sh -ec '
+            /dist/aria2b-linux-amd64 -v
+            /dist/aria2b-linux-amd64 -h >/dev/null
+          '
+      - uses: actions/upload-artifact@v7
+        with:
+          name: aria2b-linux-${{ matrix.arch }}
+          path: dist/
+          if-no-files-found: error

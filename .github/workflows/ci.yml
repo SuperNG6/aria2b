@@ -5,6 +5,7 @@ on:
     branches:
       - master
       - main
+      - rust
   pull_request:
 
 jobs:

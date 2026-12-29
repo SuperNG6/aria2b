@@ -1,0 +1,9 @@
+**
+!Cargo.toml
+!Cargo.lock
+!LICENSE
+!src/
+!src/**/*.rs
+!docker/
+!docker/musl.sh
+!docker/notices.sh
