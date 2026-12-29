@@ -9,8 +9,8 @@ publish = false
 
 [dependencies]
 base64 = "0.22"
-chrono = { version = "0.4", default-features = false, features = ["clock"] }
 hashlink = "0.11"
+jiff = { version = "1.1", default-features = false, features = ["tz-system", "tzdb-zoneinfo"] }
 percent-encoding = "2"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots"] }
 serde = { version = "1", features = ["derive"] }

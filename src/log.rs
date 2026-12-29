@@ -28,10 +28,10 @@ pub fn event(message: impl Display) {
     if env::var_os("HIDE_TIME_PREFIX").is_some_and(|v| !v.is_empty()) {
         info(message);
     } else {
-        let now = chrono::Local::now();
+        let now = jiff::ZonedDateTime::now();
         info(format_args!(
             "{} {message}",
-            now.format("%Y/%m/%d %H:%M:%S")
+            now.strftime("%Y/%m/%d %H:%M:%S")
         ));
     }
 }
