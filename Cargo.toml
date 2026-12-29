@@ -1,0 +1,23 @@
+[package]
+name = "aria2b"
+version = "2.2.9-rust.1"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/SuperNG6/aria2b"
+description = "通过 aria2 JSON-RPC 识别 BT peer 并用 ipset 封禁"
+publish = false
+
+[dependencies]
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+hashlink = "0.11"
+percent-encoding = "2"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+tokio = { version = "1", features = ["rt", "macros", "time", "signal", "sync", "process", "io-util", "net"] }
+
+[profile.release]
+strip = "symbols"
+lto = "thin"
+codegen-units = 1

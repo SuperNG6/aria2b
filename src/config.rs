@@ -1,0 +1,460 @@
+use crate::{Failure, log};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use std::{collections::HashMap, env, fs, path::PathBuf, time::Duration};
+
+pub const MAX_TIMEOUT: u64 = 2_147_483;
+const DEFAULT_BLOCK: &str = "XL,SD,XF,QD,BN,DL,TS,DT,HP,XM,FG,NX";
+
+pub const HELP: &str = "\
+用法：aria2b [选项]
+  -c, --config <路径>          读取 aria2.conf
+  -u, --url <RPC URL>          默认 http://127.0.0.1:6800/jsonrpc，别名 --rpc-url
+  -s, --secret <密钥>          RPC 密钥（以 - 开头时使用 --secret=值）
+  -b, --block-keywords <列表>  直接封禁的客户端代码，逗号分隔
+      --noprogress-keywords <列表>  监控无进度上传的客户端代码
+      --noprogress-piece <个数>     累计上传分片阈值，默认 5
+      --noprogress-wait <次数>      连续异常次数阈值，默认 10
+      --scan-interval <毫秒>   默认 5000，范围 1000–60000
+      --timeout <秒>           默认 86400，最大 2147483
+      --flush                  清空并重建受管 ipset 和对应规则后退出
+      --rpc-no-verify [true|false]  跳过 TLS 校验，本地 HTTPS 默认跳过
+      --rpc-ca <路径或 Base64>      自定义 CA
+      --rpc-cert <路径或 Base64>    客户端证书
+      --rpc-key <路径或 Base64>     客户端私钥
+  -h, --help                   显示帮助
+  -v, --version                显示版本
+
+DEV=1 输出调试日志，HIDE_TIME_PREFIX=1 隐藏时间前缀
+https://github.com/SuperNG6/aria2b";
+
+// None 表示选项出现但缺值，Some("") 表示显式传空字符串。
+#[derive(Default)]
+pub struct Args(HashMap<String, Option<String>>);
+
+impl Args {
+    pub fn parse(args: impl IntoIterator<Item = String>) -> Self {
+        let mut options = Self::default();
+        let mut args = args.into_iter().peekable();
+        while let Some(arg) = args.next() {
+            let name = match arg.as_str() {
+                "-" | "--" => continue,
+                "-h" => "help",
+                "-v" => "version",
+                "-c" => "config",
+                "-s" => "secret",
+                "-u" => "url",
+                "-b" => "block-keywords",
+                _ if arg.starts_with("--") => {
+                    let key = &arg[2..];
+                    if let Some((k, v)) = key.split_once('=') {
+                        options.0.insert(k.into(), Some(v.into()));
+                        continue;
+                    }
+                    key
+                }
+                _ if arg.starts_with('-') => &arg[1..],
+                _ => continue,
+            };
+            let value = args.next_if(|s| !s.starts_with('-'));
+            options.0.insert(name.into(), value);
+        }
+        options
+    }
+
+    pub fn flag(&self, key: &str) -> bool {
+        self.0
+            .get(key)
+            .is_some_and(|v| v.as_ref().is_none_or(|s| !s.is_empty()))
+    }
+
+    fn value(&self, key: &str) -> Option<&str> {
+        match self.0.get(key)? {
+            Some(v) => Some(v),
+            None => {
+                log::warn(format_args!("--{key} 缺少参数值，已忽略"));
+                None
+            }
+        }
+    }
+}
+
+pub struct Config {
+    pub url: String,
+    pub secret: String,
+    pub no_verify: Option<bool>,
+    pub ca: String,
+    pub cert: String,
+    pub key: String,
+    pub ipv6: bool,
+    pub timeout: u64,
+    pub interval: Duration,
+    pub block: Vec<String>,
+    pub monitor: Vec<String>,
+    pub pieces: u64,
+    pub wait: u64,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            url: "http://127.0.0.1:6800/jsonrpc".into(),
+            secret: String::new(),
+            no_verify: None,
+            ca: String::new(),
+            cert: String::new(),
+            key: String::new(),
+            ipv6: PathBuf::from("/proc/net/if_inet6").exists(),
+            timeout: 86_400,
+            interval: Duration::from_secs(5),
+            block: list(DEFAULT_BLOCK),
+            monitor: list(&format!("{DEFAULT_BLOCK},Unknown")),
+            pieces: 5,
+            wait: 10,
+        }
+    }
+}
+
+fn list(s: &str) -> Vec<String> {
+    s.split(',')
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn boolean(s: &str, fallback: bool) -> bool {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => true,
+        "0" | "false" | "no" | "off" => false,
+        _ => fallback,
+    }
+}
+
+fn find_config() -> Option<PathBuf> {
+    let home = env::home_dir().map(|h| h.join(".aria2/aria2.conf"));
+    home.into_iter()
+        .chain([
+            PathBuf::from("/tmp/etc/aria2/aria2.conf.main"),
+            PathBuf::from("/etc/aria2/aria2.conf"),
+            PathBuf::from("aria2.conf"),
+        ])
+        .find(|path| path.exists())
+}
+
+impl Config {
+    pub fn load(args: &Args) -> Result<Self, Failure> {
+        const FIX: &str = "检查 -c 参数指定的 aria2 配置文件后重启容器";
+        let mut config = Self::default();
+        let path = match args.0.get("config") {
+            Some(Some(s)) if !s.is_empty() => Some(PathBuf::from(s)),
+            Some(_) => return Err(Failure::new("显式指定的配置文件路径为空", FIX)),
+            None => find_config(),
+        };
+        if let Some(path) = path {
+            match fs::read_to_string(&path) {
+                Ok(contents) => {
+                    config.read_conf(&contents);
+                    log::info(format_args!("读取配置文件 ({}) 成功", path.display()));
+                }
+                Err(_) if args.0.contains_key("config") => {
+                    return Err(Failure::new(
+                        format!("显式指定的配置文件不可用：{}", path.display()),
+                        FIX,
+                    ));
+                }
+                Err(_) => log::warn(format_args!("读取配置文件 ({}) 失败", path.display())),
+            }
+        }
+        config.apply_cli(args);
+        Ok(config)
+    }
+
+    fn read_conf(&mut self, contents: &str) {
+        let mut port = 6800;
+        let mut secure = false;
+        for line in contents
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.starts_with('#'))
+        {
+            let Some((name, raw)) = line.split_once('=') else {
+                continue;
+            };
+            let value = raw.trim();
+            match name.trim() {
+                "rpc-secret" => self.secret = value.into(),
+                "rpc-secure" => secure = boolean(value, false),
+                "rpc-listen-port" => {
+                    if let Ok(n @ 1..) = value.parse::<u64>() {
+                        port = n;
+                    }
+                }
+                "disable-ipv6" if boolean(value, false) => self.ipv6 = false,
+                "ab-bt-ban-client-keywords" => self.block = list(value),
+                "ab-bt-ban-timeout" => self.apply("timeout", value),
+                key @ ("ab-rpc-ca" | "ab-rpc-key" | "ab-rpc-cert" | "ab-rpc-no-verify") => {
+                    self.apply(&key[3..], value)
+                }
+                key @ ("ab-bt-noprogress-keywords"
+                | "ab-bt-noprogress-piece"
+                | "ab-bt-noprogress-wait"
+                | "ab-bt-scan-interval") => self.apply(&key[6..], value),
+                _ => {}
+            }
+        }
+        self.url = format!(
+            "http{}://127.0.0.1:{port}/jsonrpc",
+            if secure { "s" } else { "" }
+        );
+    }
+
+    fn apply(&mut self, key: &str, value: &str) {
+        match key {
+            "block-keywords" => self.block = list(value),
+            "noprogress-keywords" => self.monitor = list(value),
+            "rpc-no-verify" => self.no_verify = Some(boolean(value, true)),
+            "rpc-ca" => self.ca = value.into(),
+            "rpc-cert" => self.cert = value.into(),
+            "rpc-key" => self.key = value.into(),
+            "noprogress-piece" | "noprogress-wait" | "scan-interval" | "timeout" => {
+                let Ok(n @ 1..) = value.trim().parse::<u64>() else {
+                    log::warn(format_args!("{key} 不是有效正整数，已忽略"));
+                    return;
+                };
+                match key {
+                    "noprogress-piece" => self.pieces = n,
+                    "noprogress-wait" => self.wait = n,
+                    "scan-interval" => self.interval = Duration::from_millis(n.clamp(1000, 60000)),
+                    _ => self.timeout = n,
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn apply_cli(&mut self, args: &Args) {
+        if let Some(url) = args
+            .value("url")
+            .filter(|s| !s.is_empty())
+            .or_else(|| args.value("rpc-url").filter(|s| !s.is_empty()))
+        {
+            self.url = url.into();
+        }
+        if let Some(secret) = args.value("secret") {
+            self.secret = secret.into();
+        }
+        for key in [
+            "block-keywords",
+            "noprogress-keywords",
+            "noprogress-piece",
+            "noprogress-wait",
+            "scan-interval",
+            "timeout",
+            "rpc-ca",
+            "rpc-cert",
+            "rpc-key",
+        ] {
+            if let Some(value) = args.value(key).filter(|s| !s.is_empty()) {
+                self.apply(key, value);
+            }
+        }
+        if let Some(value) = args.0.get("rpc-no-verify") {
+            self.apply("rpc-no-verify", value.as_deref().unwrap_or(""));
+        }
+        if self.timeout > MAX_TIMEOUT {
+            log::warn(format_args!(
+                "封禁时长 {}s 超过 ipset 上限，已调整为 {MAX_TIMEOUT}s",
+                self.timeout
+            ));
+            self.timeout = MAX_TIMEOUT;
+        }
+    }
+
+    pub fn ca(&self) -> Result<Option<Vec<u8>>, Failure> {
+        tls_material(&self.ca, "rpc-ca")
+    }
+
+    pub fn identity(&self) -> Result<Option<Vec<u8>>, Failure> {
+        match (
+            tls_material(&self.cert, "rpc-cert")?,
+            tls_material(&self.key, "rpc-key")?,
+        ) {
+            (None, None) => Ok(None),
+            (Some(mut cert), Some(key)) => {
+                cert.push(b'\n');
+                cert.extend(key);
+                Ok(Some(cert))
+            }
+            _ => Err(Failure::new(
+                "客户端证书或私钥缺失",
+                "同时配置 rpc-cert 和 rpc-key 后重启容器",
+            )),
+        }
+    }
+}
+
+fn tls_material(value: &str, name: &str) -> Result<Option<Vec<u8>>, Failure> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Ok(None);
+    }
+    if let Ok(data) = fs::read(value) {
+        return Ok(Some(data));
+    }
+    if value.len() > 100
+        && let Ok(data) = STANDARD.decode(value.replace(['\r', '\n'], ""))
+    {
+        return Ok(Some(data));
+    }
+    Err(Failure::new(
+        format!("无法读取 {name}"),
+        "检查 TLS 文件路径和权限或 Base64 内容后重启容器",
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(s: &[&str]) -> Args {
+        Args::parse(s.iter().map(|s| s.to_string()))
+    }
+
+    #[test]
+    fn aliases_repeat_and_preserve_strings() {
+        let opts = args(&[
+            "-c",
+            "00123",
+            "-s",
+            "0.12",
+            "--secret=001234",
+            "-u",
+            "https://localhost",
+            "-b",
+            "Q,XL",
+            "--scan-interval",
+            "--timeout=2",
+            "-v",
+            "--",
+            "-h",
+        ]);
+        assert!(opts.flag("help") && opts.flag("version"));
+        assert_eq!(opts.value("config"), Some("00123"));
+        assert_eq!(opts.value("secret"), Some("001234"));
+        assert_eq!(opts.value("block-keywords"), Some("Q,XL"));
+        assert_eq!(opts.value("url"), Some("https://localhost"));
+        assert_eq!(opts.value("timeout"), Some("2"));
+        assert_eq!(opts.0["scan-interval"], None);
+    }
+
+    #[test]
+    fn missing_is_not_true_or_one() {
+        let mut c = Config::default();
+        c.read_conf("rpc-secret=stored\nab-bt-ban-timeout=7000");
+        c.apply_cli(&args(&[
+            "-s",
+            "--url",
+            "-b",
+            "--noprogress-piece",
+            "--timeout",
+            "-1",
+        ]));
+        assert_eq!(c.secret, "stored");
+        assert_eq!(c.timeout, 7000);
+        assert_eq!(c.pieces, 5);
+        assert_eq!(c.block, list(DEFAULT_BLOCK));
+        c.apply_cli(&args(&["--secret="]));
+        assert!(c.secret.is_empty());
+        c.apply_cli(&args(&["--secret=-00123"]));
+        assert_eq!(c.secret, "-00123");
+        assert!(Config::load(&args(&["-c"])).is_err());
+    }
+
+    #[test]
+    fn merge_and_clamp() {
+        let mut c = Config {
+            ipv6: true,
+            ..Config::default()
+        };
+        c.read_conf(
+            "# rpc-secret=not-me
+            rpc-secret = 007=token # trailing
+            rpc-secure = yes
+            rpc-listen-port = 1234
+            disable-ipv6 = on
+            disable-ipv6 = false
+            ab-bt-ban-client-keywords = XL,, SD,
+            ab-bt-noprogress-keywords=Unknown, qB
+            ab-bt-noprogress-piece=3
+            ab-bt-noprogress-wait=9
+            ab-bt-ban-timeout=10000000
+            ab-bt-scan-interval=1
+            ab-rpc-no-verify=false
+            ab-rpc-ca=ca
+            ab-rpc-cert=cert
+            ab-rpc-key=key",
+        );
+        assert_eq!(c.secret, "007=token # trailing");
+        assert_eq!(c.url, "https://127.0.0.1:1234/jsonrpc");
+        assert!(!c.ipv6);
+        assert_eq!(c.block, ["XL", "SD"]);
+        assert_eq!(c.monitor, ["Unknown", "qB"]);
+        assert_eq!(c.no_verify, Some(false));
+        assert_eq!((&*c.ca, &*c.cert, &*c.key), ("ca", "cert", "key"));
+        assert_eq!(c.interval, Duration::from_secs(1));
+        c.apply_cli(&args(&[
+            "--rpc-url=http://[::1]/test",
+            "--noprogress-wait",
+            "0",
+            "--noprogress-piece=abc",
+            "--scan-interval=90000",
+            "--rpc-no-verify",
+            "-s",
+            "0001",
+            "-b",
+            "BN",
+            "--rpc-ca=CA2",
+        ]));
+        assert_eq!(c.url, "http://[::1]/test");
+        assert_eq!(c.no_verify, Some(true));
+        assert_eq!(c.ca, "CA2");
+        assert_eq!(c.secret, "0001");
+        assert_eq!(c.block, ["BN"]);
+        assert_eq!((c.pieces, c.wait), (3, 9));
+        assert_eq!(c.timeout, MAX_TIMEOUT);
+        assert_eq!(c.interval, Duration::from_secs(60));
+    }
+
+    #[test]
+    fn bool_and_override() {
+        for raw in ["yes", "On", "true", "1"] {
+            assert!(boolean(raw, false));
+        }
+        for raw in ["No", "off", "False", "0"] {
+            assert!(!boolean(raw, true));
+        }
+        let mut c = Config {
+            ipv6: false,
+            ..Config::default()
+        };
+        c.read_conf("disable-ipv6=false\nab-rpc-no-verify=yes");
+        c.apply_cli(&args(&["--rpc-no-verify=false"]));
+        assert!(!c.ipv6);
+        assert_eq!(c.no_verify, Some(false));
+    }
+
+    #[test]
+    fn tls_material_file_base64_and_error_redaction() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/LICENSE");
+        let data = fs::read(path).unwrap();
+        assert_eq!(tls_material(path, "ca").unwrap().unwrap(), data);
+        assert_eq!(
+            tls_material(&STANDARD.encode(&data), "ca")
+                .unwrap()
+                .unwrap(),
+            data
+        );
+        let error = tls_material("not-an-inline-private-key", "rpc-key").unwrap_err();
+        assert!(!error.reason.contains("not-an-inline"));
+    }
+}
