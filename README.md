@@ -1,8 +1,26 @@
 # aria2b
 
-aria2 自动 ban 掉迅雷等不受欢迎客户端的脚本（仅限 Linux）
+aria2b 通过 aria2 JSON-RPC 检查 BT peer，用 ipset 和 iptables 封禁命中策略的 IP（仅限 Linux）。
 
 由 [aria2_ban_thunder](https://github.com/makeding/aria2_ban_thunder) 改名而来。本仓库是 [makeding/aria2b](https://github.com/makeding/aria2b) 的维护分支，v2.x 版本只在本仓库发布。
+
+## Rust 试用版
+
+`rust` 分支提供 **2.2.9-rust.1**，可在没有 Node.js 的 Linux 系统中运行。沿用 v2.2.9 的配置、启动参数和防火墙集合。**试用前先停止旧服务**，避免两个进程同时写入规则。
+
+在本分支的仓库根目录运行下列命令即可导出静态二进制。编译使用 Docker Hub 官方 Rust 镜像，宿主机只需 Docker 和 Buildx。下面以 amd64 为例。
+
+```sh
+docker buildx build --platform linux/amd64 --output type=local,dest=dist .
+(cd dist && sha256sum -c aria2b-linux-amd64.sha256)
+./dist/aria2b-linux-amd64 -v
+```
+
+支持 `linux/amd64`、`linux/arm64` 和 `linux/arm/v7`。运行时仍需要 ipset、iptables 和相应内核支持，容器需授予 `NET_ADMIN`。构建包按架构命名，现有 GitHub Release 的通用 `aria2b` 文件仍为 Node.js 版本。
+
+[构建、安装与回滚](docs/rust.md) · [验收记录](docs/rust-validation.md) · [重构需求](docs/rust-prd.md) · [共用配置](#配置)
+
+## Node.js v2 版本记录
 
 > **v2.2.9**：本机和私有地址（回环、局域网、链路本地）不再被封禁，避免误伤本机、局域网设备和 Docker 网关；aria2.conf 里的 `ab-rpc-no-verify=false` 现在对本地 https 生效；程序内部错误暂停扫描时日志带上堆栈。
 >
@@ -26,28 +44,21 @@ aria2 自动 ban 掉迅雷等不受欢迎客户端的脚本（仅限 Linux）
 >
 > **v2.0.0**：稳定性大修。RPC 改 keep-alive 长连接 + system.multicall 批量；增加指数退避、SIGTERM 优雅退出、本地缓存 LRU、启动同步 ipset 状态、错误日志脱敏 secret；发布物改为单文件 bundle（无需 node_modules，curl 下来 chmod 即可跑），适合 Docker / OpenWrt。要求 Node.js 22+。
 
-# 原理
-通过 aria2 RPC （就是API）自动查找不受欢迎的 peer 然后使用 iptables + ipset 来封禁其 IP （所以 Windows / macOS 不魔改是没法用的）
+## 工作原理
 
-这是不修改 aria2 源码（其实就是自己太菜了 改不动 C++）而 ban 掉这些客户端的一个办法。
-## 客户端屏蔽规则
-### 关键字
-应该好理解吧，就是客户端名称符合关键字就ban
-### 监视进度
-- 初筛（也就是最长那行if）
-  - 名称符合config.noprogress_keywords
-  - 上传速度大于1KiB/s（太少就不管了吧，节约点性能，毕竟我写的应该一言难尽）
-  - 汇报进度为0（```aria2.getPeers```的```bitfield```全为0）
-    - TODO：不为0时也可以算下增幅够不够
+aria2b 通过 JSON-RPC 获取活跃任务，再用一次 `system.multicall` 批量读取每个任务的分片长度和 peer 列表。扫描结束后按配置间隔等待，默认 5 秒。命中策略的 IP 会进入 `bt_blacklist` 或 `bt_blacklist6`，由 INPUT 链中的 DROP 规则拦截。无需修改 aria2c 源码。
 
-符合的再进行下列判断
-- 判断进度不对劲的规则
-  - 上传了超过5个块的量
-  - 进度为0（以后可以改成各种进度不对劲的都算）
-  - 持续超过10次扫描
-  
-> **_注：_** 此处使用扫描时的瞬时速度当作扫描间隔里的平均速度，统计对每个peer的上传量（因为没找到aria2c RPC怎么获取现成/精确的每个peer的上传量，transmission倒是有）
-## 依赖
+### 直接封禁
+
+先跳过已封禁、本机、私有和链路本地地址。根据解码后的 peerId 识别客户端，普通关键词与其 `origin` 字段做区分大小写的子串匹配，例如 `XL`。表外的 Az 格式也能提取两字符代码。`Unknown` 单独匹配未知客户端，默认只参与无进度监控。
+
+### 无进度监控
+
+对命中监控名单的 peer，仅在上传速度大于 1 KiB/s、分片长度已知且 `bitfield` 没有进度位时累计上传量。程序用上传速度乘以配置间隔估算每轮的字节数，实际上传量可能有偏差。
+
+默认累计超过 5 个分片后，若下载速度持续为零，连续第 11 次异常才封禁。下载速度恢复会重置等待次数，出现分片进度会清除累计状态。RPC 子调用失败时保留对应任务的累计，避免临时故障让判定从头开始。
+
+## Node.js 版依赖
 `Node.js >= 22` `ipset` `iptables`
 
 生产运行无 npm 依赖；npm 依赖只用于开发、测试和 release 打包。
@@ -82,7 +93,7 @@ Alpine 3.23 中 `iptables` 包已提供 `ip6tables`，`iptables-legacy` 包已�
 ### Centos
     yum install ipset
 
-## 下载
+## Node.js 版下载
 > **_注意：_** npm 上的 `aria2b` 包由上游维护，停留在 v1.0.9，**不包含** v2.x 的任何修复，请不要再用 `npm i -g aria2b` 安装。
 
 ### 单文件（推荐）
@@ -112,7 +123,7 @@ Alpine 3.23 中 `iptables` 包已提供 `ip6tables`，`iptables-legacy` 包已�
     npm run lint       # 代码风格检查（ESLint）
     git pull           # 更新
 
-## GitHub Actions / gh CLI
+## Node.js 版 GitHub Actions / gh CLI
 
 使用 GitHub CLI 触发构建与测试：
 
@@ -150,9 +161,9 @@ aria2b支持寄生配置。会读取aria2本体的配置文件来找 aria2 RPC �
 | 扫描间隔 | --scan-interval | ab-bt-scan-interval | 5000 | 单位毫秒，范围 1000~60000，超出会被夹到边界
 | IP 解除封禁时间 | --timeout | ab-bt-ban-timeout | 86400 | 单位秒，应 >> scan-interval（否则刚封就过期）；最大 2147483（约 24.8 天，ipset 上限），超出会被调整到上限
 | 关闭证书校验 | --rpc-no-verify | ab-rpc-no-verify| N/A | rpc 为本地 https 时默认关闭证书校验
-| 自定义信任ca证书 | --rpc-ca | ab-rpc-ca | N/A | 路径/base64两次编码
-| 自定义信任证书 | --rpc-cert | ab-rpc-cert | N/A | 路径/base64两次编码
-| 自定义信任私钥 | --rpc-key | ab-rpc-key | N/A | 路径/base64两次编码
+| 自定义信任ca证书 | --rpc-ca | ab-rpc-ca | N/A | 文件路径或 PEM 内容的 Base64 编码
+| 自定义信任证书 | --rpc-cert | ab-rpc-cert | N/A | 文件路径或 PEM 内容的 Base64 编码
+| 自定义信任私钥 | --rpc-key | ab-rpc-key | N/A | 文件路径或 PEM 内容的 Base64 编码
 
 环境变量：
 - `DEV=1` 输出 debug 日志
@@ -163,7 +174,7 @@ aria2b支持寄生配置。会读取aria2本体的配置文件来找 aria2 RPC �
 
 > 本机和私有地址永远不会被封禁：回环（`127.0.0.0/8`、`::1`）、局域网（`10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`、`fc00::/7`）和链路本地地址（`169.254.0.0/16`、`fe80::/10`）。这样不会误伤本机、局域网设备和 Docker 网关。
 
-`--rpc-ca` `--rpc-cert` `--rpc-key` 需要同时配置，不然还是会不信任，这是 Node.js 的[设定](https://nodejs.org/api/tls.html)，这里推荐系统去手动信任 ca 证书来完成而不是这么麻烦（搜索关键词 `update-ca-trust`）
+自定义受信任 CA 可使用 `--rpc-ca`。RPC 服务端要求双向 TLS 时，需配对提供客户端证书 `--rpc-cert` 和私钥 `--rpc-key`。如需校验本地 HTTPS 证书，显式设置 `--rpc-no-verify=false`。
 ## 守护
 推荐直接放进 Docker / s6-overlay 之类的进程管理器，进程收到 `SIGTERM` 会等当前扫描完再退出，
 失败时会指数退避并节流日志。下面是 systemd 的最小化示例（仍然可用）。
