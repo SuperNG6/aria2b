@@ -99,10 +99,25 @@ impl Version {
     }
 }
 
-pub fn detect(encoded: &str) -> Client {
+pub fn decode(encoded: &str) -> Option<[u8; 20]> {
+    if !(20..=60).contains(&encoded.len()) {
+        return None;
+    }
+    let mut bytes = percent_decode_str(encoded);
+    let mut id = [0; 20];
+    for byte in &mut id {
+        *byte = bytes.next()?;
+    }
+    bytes.next().is_none().then_some(id)
+}
+
+#[cfg(test)]
+fn detect(encoded: &str) -> Client {
+    classify(&percent_decode_str(encoded).collect::<Vec<_>>())
+}
+
+pub fn classify(id: &[u8]) -> Client {
     // peerId 是二进制，直接按字节检查前缀，避免非 UTF-8 字节改变偏移。
-    let bytes = percent_decode_str(encoded).collect::<Vec<_>>();
-    let id = bytes.as_slice();
     if id.ends_with(b"UDP0") || id.ends_with(b"HTTPBT") {
         return spirit_or_comet(id).unwrap_or_else(|| Client::new("", "BitSpirit?", ""));
     }

@@ -1,0 +1,19 @@
+#!/usr/bin/with-contenv bash
+# shellcheck shell=bash
+# 仅用于 docker-aria2 的 a2b 变体。由 s6 启动，不再在 shell 中探测 RPC 或处理认证。
+set -eu
+if [[ ${A2B:-false} != true ]]; then
+    exec s6-svc -d .
+fi
+scheme=http
+if grep -Eq '^[[:space:]]*rpc-secure[[:space:]]*=[[:space:]]*true([[:space:]]*(#.*)?)?$' /config/aria2.conf; then
+    scheme=https
+fi
+if [[ -v SECRET ]]; then
+    export ARIA2B_RPC_SECRET="$SECRET"
+    unset SECRET
+fi
+if [[ ${A2B_DISABLE_LOG:-false} == true ]]; then
+    exec >/dev/null 2>&1
+fi
+exec /usr/local/bin/aria2b -c /config/aria2.conf -u "$scheme://127.0.0.1:${PORT:-6800}/jsonrpc"

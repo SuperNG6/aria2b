@@ -1,54 +1,84 @@
-use crate::{config::Config, log, peer_id};
+use crate::{config::Config, peer_id};
 use hashlink::LinkedHashMap;
 use serde::{Deserialize, Deserializer};
 use std::{
+    borrow::Cow,
+    collections::HashSet,
     net::IpAddr,
     time::{Duration, Instant},
 };
 
 const MAX_PEER_STATE: usize = 50_000;
 pub const MAX_BLOCKED_IPS: usize = 200_000;
+pub const MAX_TASKS: usize = 8192;
+const STALE: Duration = Duration::from_secs(600);
+const WINDOW: Duration = Duration::from_secs(10);
 
 pub fn eligible(ip: IpAddr, ipv6: bool) -> bool {
     match ip {
-        IpAddr::V4(v4) => !(v4.is_loopback() || v4.is_private() || v4.is_link_local()),
+        IpAddr::V4(v4) => {
+            !(v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || v4.is_broadcast())
+        }
         IpAddr::V6(v6) => {
             ipv6 && match v6.to_ipv4_mapped() {
                 Some(v4) => eligible(IpAddr::V4(v4), ipv6),
-                None => !(v6.is_loopback() || v6.is_unique_local() || v6.is_unicast_link_local()),
+                None => {
+                    !(v6.is_loopback()
+                        || v6.is_unique_local()
+                        || v6.is_unicast_link_local()
+                        || v6.is_multicast()
+                        || v6.is_unspecified())
+                }
             }
         }
     }
 }
 
-// aria2 通常用 JSON 字符串表示数字。兼容数字形式，缺失和非法值按 0 处理。
-fn number<'de, D: Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
-    let v = serde_json::Value::deserialize(d)?;
-    Ok(v.as_f64()
-        .or_else(|| v.as_str()?.trim().parse().ok())
-        .filter(|n| n.is_finite())
-        .unwrap_or_default())
+// aria2 用字符串表示数值。未知和损坏的值不能作为「下载速度为零」的证据。
+fn number<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
+    let raw = <&serde_json::value::RawValue>::deserialize(d)?.get();
+    let text = raw
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(raw);
+    Ok(text.parse().ok())
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Deserialize, Default, PartialEq)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Status {
     #[serde(deserialize_with = "number")]
-    pub piece_length: f64,
+    piece_length: Option<u64>,
     #[serde(deserialize_with = "number")]
-    pub num_pieces: f64,
+    num_pieces: Option<u64>,
+    #[serde(deserialize_with = "number")]
+    upload_length: Option<u64>,
+    pub info_hash: String,
 }
 
-#[derive(Deserialize, Default)]
-#[serde(default, rename_all = "camelCase")]
-pub struct Peer {
-    pub ip: String,
-    pub peer_id: String,
-    pub bitfield: String,
-    #[serde(deserialize_with = "number")]
-    pub upload_speed: f64,
-    #[serde(deserialize_with = "number")]
-    pub download_speed: f64,
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Peer<'a> {
+    ip: IpAddr,
+    #[serde(borrow)]
+    peer_id: Cow<'a, str>,
+    #[serde(default, borrow)]
+    bitfield: Cow<'a, str>,
+    #[serde(default, deserialize_with = "number")]
+    upload_speed: Option<u64>,
+    #[serde(default, deserialize_with = "number")]
+    download_speed: Option<u64>,
+    #[serde(default, deserialize_with = "number")]
+    port: Option<u64>,
+    #[serde(default, borrow)]
+    am_choking: Cow<'a, str>,
+    #[serde(default, borrow)]
+    seeder: Cow<'a, str>,
 }
 
 pub struct Ban {
@@ -57,325 +87,356 @@ pub struct Ban {
 }
 
 #[derive(Default)]
-pub struct Blocked(LinkedHashMap<IpAddr, Instant>);
+pub struct Queue {
+    pub bans: Vec<Ban>,
+    queued: HashSet<IpAddr>,
+}
+
+#[derive(Default)]
+pub struct Blocked {
+    entries: LinkedHashMap<IpAddr, Instant>,
+    earliest: Option<Instant>,
+}
 
 impl Blocked {
     pub fn remember(&mut self, ip: IpAddr, seconds: u64) {
         if let Some(until) = Instant::now().checked_add(Duration::from_secs(seconds)) {
-            self.0.replace(ip, until);
-            if self.0.len() > MAX_BLOCKED_IPS {
-                self.0.pop_front();
+            self.earliest = Some(self.earliest.map_or(until, |earliest| earliest.min(until)));
+            self.entries.replace(ip, until);
+            if self.entries.len() > MAX_BLOCKED_IPS {
+                self.entries.pop_front();
             }
         }
     }
 
     pub fn contains(&self, ip: IpAddr) -> bool {
-        self.0.get(&ip).is_some_and(|until| *until > Instant::now())
+        self.entries
+            .get(&ip)
+            .is_some_and(|until| *until > Instant::now())
     }
 
     pub fn prune(&mut self) {
         let now = Instant::now();
-        self.0.retain(|_, until| *until > now);
+        if self.earliest.is_none_or(|time| time > now) {
+            return;
+        }
+        self.earliest = None;
+        self.entries.retain(|_, until| {
+            if *until <= now {
+                return false;
+            }
+            self.earliest = Some(self.earliest.map_or(*until, |e| e.min(*until)));
+            true
+        });
+        if self.entries.is_empty() && self.entries.capacity() > 4096 {
+            self.entries = LinkedHashMap::new();
+        }
     }
 
     pub fn len(&self) -> usize {
-        self.0.len()
+        self.entries.len()
     }
 }
 
-#[derive(Default)]
-struct Progress {
-    uploaded: f64,
-    wait: u64,
-    seen: bool,
+struct Task {
+    generation: u64,
+    complete: bool,
+    status: Status,
+    round: u64,
+    last: Instant,
 }
 
-type Key = (String, String, IpAddr);
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct Key {
+    generation: u64,
+    id: [u8; 20],
+    ip: IpAddr,
+    port: u16,
+}
+
+struct Progress {
+    uploaded: u64,
+    samples: u32,
+    wait: u64,
+    round: u64,
+    speed: u64,
+    last_active: Instant,
+}
+
+// 同一任务的所有 peer 共用实际上传增量上限。速度只用于分摊，不能代表字节计数。
+struct Budget {
+    generation: u64,
+    bytes: u64,
+    speed_sum: u128,
+    millis: u64,
+    piece: u64,
+    pieces: u64,
+}
+
+impl Budget {
+    fn credit(&self, speed: u64, previous: u64) -> u64 {
+        if self.speed_sum == 0 {
+            return 0;
+        }
+        let rate = speed.min(previous);
+        let share = (u128::from(self.bytes) * u128::from(rate) / self.speed_sum) as u64;
+        share.min(rate.saturating_mul(self.millis) / 1000)
+    }
+}
 
 #[derive(Default)]
 pub struct Policy {
     states: LinkedHashMap<Key, Progress>,
+    tasks: LinkedHashMap<String, Task>,
+    generation: u64,
+    round: u64,
 }
 
 impl Policy {
-    // 不为每轮所有活跃 peer 另建副本，只在有状态的条目上记录是否出现。
-    pub fn finish(&mut self, complete: bool) {
-        self.states.retain(|_, state| {
-            let seen = std::mem::take(&mut state.seen);
-            !complete || seen
-        });
+    pub fn len(&self) -> usize {
+        self.states.len()
     }
 
-    pub fn consider(
+    // 同一 IP 可以跨任务出现。写入成功就清除全部旧证据，即使 timeout 比扫描间隔短。
+    pub fn confirmed(&mut self, blocked: &Blocked) {
+        if blocked.len() > 0 {
+            self.states.retain(|key, _| !blocked.contains(key.ip));
+        }
+    }
+
+    // tellActive 有效时，已经离开的 gid 不能因别的任务报错而保留会话。
+    pub fn retain_active(&mut self, gids: &HashSet<&str>) {
+        self.tasks.retain(|gid, _| gids.contains(gid.as_str()));
+    }
+
+    pub fn mark_incomplete(&mut self, gid: &str) {
+        if let Some(task) = self.tasks.get_mut(gid) {
+            task.complete = false;
+        }
+    }
+
+    pub fn has_result(&self) -> bool {
+        self.tasks.values().any(|t| t.round == self.round)
+    }
+
+    pub fn finish(&mut self, complete: bool) {
+        let now = Instant::now();
+        // 只有结果不确定的任务才保留缺失 Peer。部分失败不能让已确认离线的
+        // Peer 在重连后继承旧证据。正常完整轮次不需要额外分配。
+        let pending = (!complete && !self.states.is_empty()).then(|| {
+            self.tasks
+                .values()
+                .filter(|t| t.round != self.round || !t.complete)
+                .map(|t| t.generation)
+                .collect::<HashSet<_>>()
+        });
+        self.states.retain(|key, s| {
+            (s.round == self.round
+                || pending
+                    .as_ref()
+                    .is_some_and(|p| p.contains(&key.generation)))
+                && now.saturating_duration_since(s.last_active) < STALE
+        });
+        self.tasks.retain(|_, t| {
+            (!complete || t.round == self.round) && now.saturating_duration_since(t.last) < STALE
+        });
+        // hashlink 会保留空闲节点。大任务结束后主动归还高水位分配。
+        if self.states.is_empty() && self.states.capacity() > 4096 {
+            self.states = LinkedHashMap::new();
+        }
+        if self.tasks.is_empty() && self.tasks.capacity() > 1024 {
+            self.tasks = LinkedHashMap::new();
+        }
+        self.round = self.round.wrapping_add(1);
+    }
+
+    fn budget(&mut self, gid: &str, status: Status, now: Instant, interval: Duration) -> Budget {
+        let mut budget = Budget {
+            generation: 0,
+            bytes: 0,
+            speed_sum: 0,
+            millis: 0,
+            piece: status.piece_length.unwrap_or(0),
+            pieces: status.num_pieces.unwrap_or(0),
+        };
+        if let Some(task) = self.tasks.get_mut(gid)
+            && now.saturating_duration_since(task.last) < STALE
+            && task.status.info_hash == status.info_hash
+            && task.status.piece_length == status.piece_length
+            && task.status.num_pieces == status.num_pieces
+            && let Some(delta) = status
+                .upload_length
+                .zip(task.status.upload_length)
+                .and_then(|(new, old)| new.checked_sub(old))
+        {
+            let gap = now.saturating_duration_since(task.last);
+            if task.round.wrapping_add(1) == self.round && gap <= interval * 2 {
+                budget.bytes = delta;
+                budget.millis = gap.min(interval).min(WINDOW).as_millis() as u64;
+            }
+            budget.generation = task.generation;
+        } else {
+            self.generation = self.generation.wrapping_add(1);
+            budget.generation = self.generation;
+        }
+        self.tasks.insert(
+            gid.to_owned(),
+            Task {
+                complete: true,
+                generation: budget.generation,
+                status,
+                round: self.round,
+                last: now,
+            },
+        );
+        if self.tasks.len() > MAX_TASKS {
+            self.tasks.pop_front();
+        }
+        budget
+    }
+
+    pub fn evaluate(
+        &mut self,
+        scan: &mut Scan<'_>,
+        gid: &str,
+        status: Status,
+        peers: &[Peer<'_>],
+        now: Instant,
+    ) {
+        let mut budget = self.budget(gid, status, now, scan.config.interval);
+        budget.speed_sum = peers
+            .iter()
+            .filter_map(|p| p.upload_speed)
+            .map(u128::from)
+            .sum();
+        for peer in peers {
+            let ip = peer.ip.to_canonical();
+            if !eligible(ip, scan.ipv6)
+                || scan.blocked.contains(ip)
+                || scan.queue.queued.contains(&ip)
+            {
+                continue;
+            }
+            let Some(id) = peer_id::decode(&peer.peer_id) else {
+                continue;
+            };
+            // 握手完成前可能有全零 ID。只接受确实传输过数据或合法的非零 bitfield。
+            if id == [0; 20]
+                && peer.upload_speed.unwrap_or(0) == 0
+                && peer.download_speed.unwrap_or(0) == 0
+                && !(peer.bitfield.len() as u64 == budget.pieces.div_ceil(8) * 2
+                    && peer.bitfield.bytes().all(|b| b.is_ascii_hexdigit())
+                    && peer.bitfield.bytes().any(|b| b != b'0'))
+            {
+                continue;
+            }
+            let client = peer_id::classify(&id);
+            let key = Key {
+                ip,
+                id,
+                generation: budget.generation,
+                port: peer.port.and_then(|p| p.try_into().ok()).unwrap_or(0),
+            };
+            let direct = client.matches(&scan.config.block);
+            if !direct
+                && (!client.matches(&scan.config.monitor)
+                    || !self.suspect(scan.config, key, &budget, peer, now))
+            {
+                continue;
+            }
+            // 等写入成功后再由 confirmed 清理，避免短暂故障丢掉数分钟的证据。
+            if scan.queue.bans.len() < MAX_PEER_STATE {
+                scan.queue.queued.insert(ip);
+                let label = if direct {
+                    client.label()
+                } else {
+                    format!("{}，持续无进度", client.label())
+                };
+                scan.queue.bans.push(Ban { ip, label });
+            }
+        }
+    }
+
+    fn suspect(
         &mut self,
         config: &Config,
-        blocked: &Blocked,
-        gid: &str,
-        status: &Status,
-        peer: Peer,
-    ) -> Option<Ban> {
-        let ip = peer.ip.parse().ok()?;
-        if !eligible(ip, config.ipv6) {
-            return None;
-        }
-        let key = (gid.to_owned(), peer.peer_id, ip);
-        if blocked.contains(ip) {
-            if let Some(s) = self.states.get_mut(&key) {
-                s.seen = true;
-            }
-            return None;
-        }
-        let client = peer_id::detect(&key.1);
-        let direct = client.matches(&config.block);
-        if !direct {
-            if !client.matches(&config.monitor)
-                || peer.upload_speed <= 1024.0
-                || status.piece_length <= 0.0
-                || peer
-                    .bitfield
-                    .bytes()
-                    .any(|b| matches!(b, b'1'..=b'9' | b'a'..=b'f' | b'A'..=b'F'))
-            {
-                self.states.remove(&key);
-                return None;
-            }
-
-            // get_mut 保持插入顺序。不能使用会将已有元素移至队尾的 or_default。
-            if !self.states.contains_key(&key) {
-                if self.states.len() >= MAX_PEER_STATE {
-                    self.states.pop_front();
-                }
-                self.states.insert(key.clone(), Progress::default());
-            }
-            let state = self.states.get_mut(&key)?;
-            state.seen = true;
-            state.uploaded += peer.upload_speed * config.interval.as_millis() as f64 / 1000.0;
-            let pieces = state.uploaded / status.piece_length;
-            if pieces <= config.pieces as f64 {
-                return None;
-            }
-            if peer.download_speed != 0.0 {
-                state.wait = 0;
-                return None;
-            }
-            state.wait += 1;
-            if state.wait <= config.wait {
-                return None;
-            }
-            log::info(format_args!(
-                "封禁疑似无进度上传 BT peer：{ip}，已上传约 {pieces:.2} 个分片，对方进度仍为 0/{}，连续异常 {} 次（阈值 {}）",
-                status.num_pieces, state.wait, config.wait
-            ));
-        }
-        // 入队就重置，ipset 临时故障时也须重新累计。
-        self.states.remove(&key);
-        let label = if client.name == "unknown"
-            && config
-                .block
-                .iter()
-                .any(|k| k.eq_ignore_ascii_case("unknown"))
+        key: Key,
+        budget: &Budget,
+        peer: &Peer<'_>,
+        now: Instant,
+    ) -> bool {
+        if budget.piece == 0
+            || budget.pieces == 0
+            || !matches!(peer.seeder.as_ref(), "" | "false")
+            || peer.bitfield.len() as u64 != budget.pieces.div_ceil(8) * 2
+            || !peer.bitfield.bytes().all(|b| b == b'0')
+            || peer.download_speed != Some(0)
         {
-            "Unknown".into()
-        } else {
-            client.label()
+            self.states.remove(&key);
+            return false;
+        }
+        let speed = match (peer.am_choking.as_ref(), peer.upload_speed) {
+            ("false", Some(n)) if n > 1024 => n,
+            _ => 0,
         };
-        Some(Ban { ip, label })
+        let Some(state) = self.states.get_mut(&key) else {
+            // 固定顺序循环扫描超过容量的列表时，逐项 FIFO 淘汰会让所有会话永远停在首轮。
+            // 优先保留活跃会话，空位在每轮 finish 后交给新到者。
+            if speed > 0 && self.states.len() < MAX_PEER_STATE {
+                self.states.insert(
+                    key,
+                    Progress {
+                        uploaded: 0,
+                        samples: 0,
+                        wait: 0,
+                        round: self.round,
+                        speed,
+                        last_active: now,
+                    },
+                );
+            }
+            return false;
+        };
+        if state.round == self.round {
+            return false;
+        }
+        if now.saturating_duration_since(state.last_active) >= STALE {
+            self.states.remove(&key);
+            return false;
+        }
+        let credit = if state.round.wrapping_add(1) == self.round {
+            budget.credit(speed, state.speed)
+        } else {
+            0
+        };
+        state.round = self.round;
+        state.speed = speed;
+        if speed > 0 {
+            state.last_active = now;
+        }
+        if credit > 0 {
+            state.samples = state.samples.saturating_add(1);
+            state.uploaded = state.uploaded.saturating_add(credit);
+        }
+        if state.uploaded <= budget.piece.saturating_mul(config.pieces) || state.samples < 2 {
+            return false;
+        }
+        // choke 期间观察 HAVE。若持续超过两倍阈值且已有 3 个独立增量，
+        // 不必等到再分配上传槽位才处理；较弱的证据必须等待新的上传。
+        state.wait = state.wait.saturating_add(1);
+        let strong = peer.am_choking == "true"
+            && state.samples >= 3
+            && state.uploaded > budget.piece.saturating_mul(config.pieces).saturating_mul(2);
+        state.wait > config.wait && (credit > 0 || strong)
     }
+}
+
+pub struct Scan<'a> {
+    pub config: &'a Config,
+    pub ipv6: bool,
+    pub blocked: &'a Blocked,
+    pub queue: Queue,
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn fixture() -> (Status, Peer) {
-        let status = Status {
-            piece_length: 10_240.0,
-            num_pieces: 100.0,
-        };
-        let peer = Peer {
-            ip: "203.0.113.1".into(),
-            peer_id: "-ZZ1234-".into(),
-            upload_speed: 2048.0,
-            download_speed: 0.0,
-            bitfield: "0000".into(),
-        };
-        (status, peer)
-    }
-
-    #[test]
-    fn protect_private_loopback_link_local_and_mapped() {
-        let mut policy = Policy::default();
-        let config = Config {
-            ipv6: true,
-            ..Config::default()
-        };
-        let blocked = Blocked::default();
-        for ip in [
-            "127.99.1.1",
-            "10.0.0.1",
-            "172.16.0.1",
-            "172.31.255.255",
-            "192.168.1.1",
-            "169.254.255.255",
-            "::1",
-            "fc01::1",
-            "fdff::1",
-            "fe80::a",
-            "febf::1",
-            "::ffff:10.0.0.1",
-            "::ffff:c0a8:202",
-            "::ffff:127.1.2.3",
-            "invalid",
-            "-exist",
-        ] {
-            for peer_id in ["-XL1234-", "-ZZ1234-"] {
-                let (status, mut peer) = fixture();
-                peer.ip = ip.into();
-                peer.peer_id = peer_id.into();
-                assert!(
-                    policy
-                        .consider(&config, &blocked, "g", &status, peer)
-                        .is_none(),
-                    "{ip}"
-                );
-            }
-        }
-        assert!(policy.states.is_empty());
-        for ip in [
-            "100.64.0.1",
-            "172.15.255.255",
-            "172.32.0.0",
-            "198.51.100.2",
-            "2001:db8::1",
-        ] {
-            assert!(eligible(ip.parse().unwrap(), true), "{ip}");
-        }
-        assert!(!eligible("2001:db8::1".parse().unwrap(), false));
-    }
-
-    #[test]
-    fn exact_threshold_partial_failure_and_failed_ban() {
-        let config = Config::default();
-        let mut policy = Policy::default();
-        for i in 1..=18 {
-            if i == 8 {
-                policy.finish(false);
-                continue;
-            }
-            let (status, peer) = fixture();
-            let ban = policy.consider(&config, &Blocked::default(), "g", &status, peer);
-            assert_eq!(ban.is_some(), i == 17, "round {i}");
-            // 模拟入队后的 ipset add 失败，第 18 轮必须从头累计。
-            if i == 17 {
-                assert!(policy.states.is_empty());
-            }
-            policy.finish(true);
-        }
-        policy.finish(true);
-        assert!(policy.states.is_empty());
-    }
-
-    #[test]
-    fn download_resets_wait_and_progress_clears_all() {
-        let mut policy = Policy::default();
-        let config = Config {
-            pieces: 1,
-            wait: 1,
-            ..Config::default()
-        };
-        for i in 1..=7 {
-            let (status, mut peer) = fixture();
-            if i == 3 {
-                peer.download_speed = 50.0;
-            }
-            if i == 5 {
-                peer.bitfield = "000A".into();
-            }
-            assert!(
-                policy
-                    .consider(&config, &Blocked::default(), "g", &status, peer)
-                    .is_none()
-            );
-            policy.finish(true);
-            assert_eq!(policy.states.len(), usize::from(i != 5));
-        }
-    }
-
-    #[test]
-    fn skip_unmonitored_slow_or_missing_piece_length() {
-        let mut policy = Policy::default();
-        for i in 0..4 {
-            let (mut status, mut peer) = fixture();
-            match i {
-                0 => peer.upload_speed = 1024.0,
-                1 => status.piece_length = 0.0,
-                2 => peer.peer_id = "-qB0001-".into(),
-                _ => peer.bitfield = "0".repeat(8192) + "f",
-            }
-            assert!(
-                policy
-                    .consider(&Config::default(), &Blocked::default(), "g", &status, peer)
-                    .is_none()
-            );
-            assert!(policy.states.is_empty());
-        }
-    }
-
-    #[test]
-    fn peer_key_separates_gid_id_and_address() {
-        let mut policy = Policy::default();
-        for (gid, id, ip) in [
-            ("a", "x", "203.0.113.1"),
-            ("b", "x", "203.0.113.1"),
-            ("b", "y", "203.0.113.1"),
-            ("b", "y", "203.0.113.2"),
-        ] {
-            let (status, mut peer) = fixture();
-            peer.peer_id = id.into();
-            peer.ip = ip.into();
-            policy.consider(&Config::default(), &Blocked::default(), gid, &status, peer);
-        }
-        assert_eq!(policy.states.len(), 4);
-    }
-
-    #[test]
-    fn blocked_ip_expires_and_is_not_requeued() {
-        let mut blocked = Blocked::default();
-        let (status, mut peer) = fixture();
-        peer.peer_id = "-XL1234-".into();
-        let ip = peer.ip.parse().unwrap();
-        blocked.remember(ip, 60);
-        assert!(blocked.contains(ip));
-        assert!(
-            Policy::default()
-                .consider(&Config::default(), &blocked, "g", &status, peer)
-                .is_none()
-        );
-        blocked.remember(ip, 0);
-        assert!(!blocked.contains(ip));
-        blocked.prune();
-        assert_eq!(blocked.len(), 0);
-    }
-
-    #[test]
-    fn capacities_evict_oldest_inserted() {
-        let mut blocked = Blocked::default();
-        let ip = |i: u32| IpAddr::from(i.to_be_bytes());
-        for i in 0..MAX_BLOCKED_IPS as u32 {
-            blocked.remember(ip(i), 3600);
-        }
-        blocked.remember(ip(0), 1);
-        blocked.remember(ip(MAX_BLOCKED_IPS as u32), 60);
-        assert!(!blocked.contains(ip(0)));
-        assert_eq!(blocked.len(), MAX_BLOCKED_IPS);
-
-        let mut policy = Policy::default();
-        let config = Config::default();
-        for i in (0..MAX_PEER_STATE).chain([0, MAX_PEER_STATE]) {
-            let (status, peer) = fixture();
-            policy.consider(&config, &blocked, &i.to_string(), &status, peer);
-        }
-        assert_eq!(policy.states.len(), MAX_PEER_STATE);
-        assert_eq!(policy.states.front().unwrap().0.0, "1");
-    }
-}
+mod tests;

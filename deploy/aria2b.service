@@ -1,0 +1,15 @@
+[Unit]
+Description=aria2b BT peer filter
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/aria2b -c /etc/aria2/aria2.conf
+Restart=on-failure
+RestartSec=15s
+TimeoutStopSec=10s
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

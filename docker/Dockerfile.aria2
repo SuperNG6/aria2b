@@ -1,0 +1,26 @@
+# 过渡镜像，仅用于 a2b 变体试装。artifacts 为已校验的本地构建目录。
+ARG ARIA2_IMAGE=superng6/aria2:a2b-latest@sha256:0ee750a39c2897f9e939003a5cdee4f5fa71444cb53af9039dd7b60d6129f258
+FROM ${ARIA2_IMAGE}
+ARG TARGETARCH
+ARG TARGETVARIANT
+ARG A2B_VERSION=3.0.0
+ENV CRA2B=false
+RUN --mount=type=bind,from=artifacts,target=/artifacts <<'SH'
+set -eu
+case "$TARGETARCH/${TARGETVARIANT:-}" in
+    amd64/|amd64/v1) arch=amd64 ;;
+    arm64/|arm64/v8) arch=arm64 ;;
+    arm/v7) arch=armv7 ;;
+    *) echo '不支持的架构' >&2; exit 1 ;;
+esac
+cd /artifacts
+name=aria2b-linux-$arch
+test "$(sha256sum "$name")" = "$(cat "$name.sha256")"
+cp "$name" /usr/local/bin/aria2b
+chmod 755 /usr/local/bin/aria2b
+test "$(aria2b --version)" = "aria2b v$A2B_VERSION by huggy"
+apk del --no-network nodejs
+if command -v node >/dev/null; then exit 1; fi
+sed -i "s/^docker-aria2b-.*/docker-aria2b-v$A2B_VERSION/" /aria2/build-date
+SH
+COPY --chmod=0755 docker/aria2b.run /etc/services.d/aria2b/run

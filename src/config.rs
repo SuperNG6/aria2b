@@ -1,6 +1,13 @@
 use crate::{Failure, log};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use std::{collections::HashMap, env, fs, path::PathBuf, time::Duration};
+use std::{
+    collections::HashMap,
+    env, fs,
+    io::{self, Read},
+    os::unix::fs::OpenOptionsExt,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 pub const MAX_TIMEOUT: u64 = 2_147_483;
 const DEFAULT_BLOCK: &str = "XL,SD,XF,QD,BN,DL,TS,DT,HP,XM,FG,NX";
@@ -9,14 +16,14 @@ pub const HELP: &str = "\
 用法：aria2b [选项]
   -c, --config <路径>          读取 aria2.conf
   -u, --url <RPC URL>          默认 http://127.0.0.1:6800/jsonrpc，别名 --rpc-url
-  -s, --secret <密钥>          RPC 密钥（以 - 开头时使用 --secret=值）
+  -s, --secret <密钥>          RPC 密钥（优先使用 ARIA2B_RPC_SECRET）
   -b, --block-keywords <列表>  直接封禁的客户端代码，逗号分隔
       --noprogress-keywords <列表>  监控无进度上传的客户端代码
-      --noprogress-piece <个数>     累计上传分片阈值，默认 5
-      --noprogress-wait <次数>      连续异常次数阈值，默认 10
+      --noprogress-piece <个数>     保守估算的上传分片阈值，默认 5
+      --noprogress-wait <次数>      越过阈值后的观察次数，默认 10
       --scan-interval <毫秒>   默认 5000，范围 1000–60000
       --timeout <秒>           默认 86400，最大 2147483
-      --flush                  清空并重建受管 ipset 和对应规则后退出
+      --flush                  清空受管 ipset 并确保 DROP 规则存在后退出
       --rpc-no-verify [true|false]  跳过 TLS 校验，本地 HTTPS 默认跳过
       --rpc-ca <路径或 Base64>      自定义 CA
       --rpc-cert <路径或 Base64>    客户端证书
@@ -37,7 +44,8 @@ impl Args {
         let mut args = args.into_iter().peekable();
         while let Some(arg) = args.next() {
             let name = match arg.as_str() {
-                "-" | "--" => continue,
+                "-" => continue,
+                "--" => break,
                 "-h" => "help",
                 "-v" => "version",
                 "-c" => "config",
@@ -52,10 +60,15 @@ impl Args {
                     }
                     key
                 }
-                _ if arg.starts_with('-') => &arg[1..],
+                _ if arg.starts_with('-') && &arg[1..] != "flush" => &arg[1..],
                 _ => continue,
             };
-            let value = args.next_if(|s| !s.starts_with('-'));
+            // s6 使用 -s "$SECRET"。值可能恰好是 --flush，绝不能将其作为命令执行。
+            let value = if name == "secret" {
+                args.next()
+            } else {
+                args.next_if(|s| !s.starts_with('-'))
+            };
             options.0.insert(name.into(), value);
         }
         options
@@ -64,7 +77,7 @@ impl Args {
     pub fn flag(&self, key: &str) -> bool {
         self.0
             .get(key)
-            .is_some_and(|v| v.as_ref().is_none_or(|s| !s.is_empty()))
+            .is_some_and(|v| v.as_deref().is_none_or(|s| boolean(s, false)))
     }
 
     fn value(&self, key: &str) -> Option<&str> {
@@ -103,7 +116,7 @@ impl Default for Config {
             ca: String::new(),
             cert: String::new(),
             key: String::new(),
-            ipv6: PathBuf::from("/proc/net/if_inet6").exists(),
+            ipv6: true, // 是否允许；系统是否支持由防火墙每轮健康检查重新判断。
             timeout: 86_400,
             interval: Duration::from_secs(5),
             block: list(DEFAULT_BLOCK),
@@ -141,9 +154,27 @@ fn find_config() -> Option<PathBuf> {
         .find(|path| path.exists())
 }
 
+// 避免 FIFO 在单线程运行时中永久阻塞，限制配置与 TLS 文件的读取量。
+fn read_regular(path: &Path) -> io::Result<Vec<u8>> {
+    const LIMIT: u64 = 4 * 1024 * 1024;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("需要普通文件"));
+    }
+    let mut data = Vec::new();
+    file.take(LIMIT + 1).read_to_end(&mut data)?;
+    if data.len() as u64 > LIMIT {
+        return Err(io::Error::other("文件超过 4 MiB"));
+    }
+    Ok(data)
+}
+
 impl Config {
     pub fn load(args: &Args) -> Result<Self, Failure> {
-        const FIX: &str = "检查 -c 参数指定的 aria2 配置文件后重启容器";
+        const FIX: &str = "检查 -c 参数指定的 aria2 配置文件";
         let mut config = Self::default();
         let path = match args.0.get("config") {
             Some(Some(s)) if !s.is_empty() => Some(PathBuf::from(s)),
@@ -151,19 +182,20 @@ impl Config {
             None => find_config(),
         };
         if let Some(path) = path {
-            match fs::read_to_string(&path) {
-                Ok(contents) => {
-                    config.read_conf(&contents);
-                    log::info(format_args!("读取配置文件 ({}) 成功", path.display()));
-                }
-                Err(_) if args.0.contains_key("config") => {
-                    return Err(Failure::new(
-                        format!("显式指定的配置文件不可用：{}", path.display()),
-                        FIX,
-                    ));
-                }
-                Err(_) => log::warn(format_args!("读取配置文件 ({}) 失败", path.display())),
-            }
+            let data = read_regular(&path).map_err(|_| {
+                let reason = if args.0.contains_key("config") {
+                    "显式指定的配置文件不可用"
+                } else {
+                    "配置文件不可用"
+                };
+                Failure::new(reason, FIX)
+            })?;
+            let contents = std::str::from_utf8(&data)
+                .map_err(|_| Failure::new("配置文件需要 UTF-8 编码", FIX))?;
+            config.read_conf(contents);
+        }
+        if let Ok(secret) = env::var("ARIA2B_RPC_SECRET") {
+            config.secret = secret;
         }
         config.apply_cli(args);
         Ok(config)
@@ -212,7 +244,7 @@ impl Config {
         match key {
             "block-keywords" => self.block = list(value),
             "noprogress-keywords" => self.monitor = list(value),
-            "rpc-no-verify" => self.no_verify = Some(boolean(value, true)),
+            "rpc-no-verify" => self.no_verify = Some(boolean(value, false)),
             "rpc-ca" => self.ca = value.into(),
             "rpc-cert" => self.cert = value.into(),
             "rpc-key" => self.key = value.into(),
@@ -259,7 +291,7 @@ impl Config {
             }
         }
         if let Some(value) = args.0.get("rpc-no-verify") {
-            self.apply("rpc-no-verify", value.as_deref().unwrap_or(""));
+            self.apply("rpc-no-verify", value.as_deref().unwrap_or("true"));
         }
         if self.timeout > MAX_TIMEOUT {
             log::warn(format_args!(
@@ -287,7 +319,7 @@ impl Config {
             }
             _ => Err(Failure::new(
                 "客户端证书或私钥缺失",
-                "同时配置 rpc-cert 和 rpc-key 后重启容器",
+                "同时配置 rpc-cert 和 rpc-key ",
             )),
         }
     }
@@ -298,7 +330,7 @@ fn tls_material(value: &str, name: &str) -> Result<Option<Vec<u8>>, Failure> {
     if value.is_empty() {
         return Ok(None);
     }
-    if let Ok(data) = fs::read(value) {
+    if let Ok(data) = read_regular(Path::new(value)) {
         return Ok(Some(data));
     }
     if value.len() > 100
@@ -308,7 +340,7 @@ fn tls_material(value: &str, name: &str) -> Result<Option<Vec<u8>>, Failure> {
     }
     Err(Failure::new(
         format!("无法读取 {name}"),
-        "检查 TLS 文件路径和权限或 Base64 内容后重启容器",
+        "检查 TLS 文件路径和权限或 Base64 内容",
     ))
 }
 
@@ -335,8 +367,8 @@ mod tests {
             "--scan-interval",
             "--timeout=2",
             "-v",
-            "--",
             "-h",
+            "--",
         ]);
         assert!(opts.flag("help") && opts.flag("version"));
         assert_eq!(opts.value("config"), Some("00123"));
@@ -348,16 +380,28 @@ mod tests {
     }
 
     #[test]
+    fn flush_requires_a_deliberate_request() {
+        for raw in ["false", "off", "0", "no", "typo", ""] {
+            assert!(!args(&[&format!("--flush={raw}")]).flag("flush"));
+            assert!(!args(&["--flush", raw]).flag("flush"));
+        }
+        assert!(!args(&["--", "--flush"]).flag("flush"));
+        assert!(!args(&["-flush"]).flag("flush"));
+        assert!(args(&["--flush", "-c", "path"]).flag("flush"));
+        assert!(args(&["--flush=yes"]).flag("flush"));
+    }
+
+    #[test]
     fn missing_is_not_true_or_one() {
         let mut c = Config::default();
         c.read_conf("rpc-secret=stored\nab-bt-ban-timeout=7000");
         c.apply_cli(&args(&[
-            "-s",
             "--url",
             "-b",
             "--noprogress-piece",
             "--timeout",
             "-1",
+            "--secret",
         ]));
         assert_eq!(c.secret, "stored");
         assert_eq!(c.timeout, 7000);
@@ -368,6 +412,19 @@ mod tests {
         c.apply_cli(&args(&["--secret=-00123"]));
         assert_eq!(c.secret, "-00123");
         assert!(Config::load(&args(&["-c"])).is_err());
+    }
+
+    #[test]
+    fn s6_secret_is_always_literal() {
+        for secret in ["-", "-01", "--flush", "--version", "x=y# q", "中文\n\\\""] {
+            let long = args(&["--secret", secret, "--timeout=8"]);
+            assert_eq!(long.value("secret"), Some(secret));
+            assert!(!long.flag("flush"));
+            let opts = args(&["-s", secret, "--timeout=8"]);
+            assert_eq!(opts.value("secret"), Some(secret));
+            assert!(!opts.flag("flush") && !opts.flag("version"));
+            assert_eq!(opts.value("timeout"), Some("8"));
+        }
     }
 
     #[test]

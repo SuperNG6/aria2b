@@ -1,129 +1,37 @@
-name: Release
-
+name: Prepare v3 release draft
 on:
-  workflow_dispatch:
-    inputs:
-      tag:
-        description: Tag to release (vX.Y.Z or X.Y.Z)
-        required: true
   push:
-    tags:
-      - "v*"
+    tags: ['v3.*']
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  release:
-    runs-on: ubuntu-latest
+  verify:
+    uses: ./.github/workflows/ci.yml
+    with:
+      extended: true
+
+  draft:
+    needs: verify
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
     steps:
-      - name: Checkout
-        uses: actions/checkout@v6
-      - name: Setup Node
-        uses: actions/setup-node@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: npm-shrinkwrap.json
-      - name: Install
-        run: npm ci
-      - name: Syntax check
-        run: node --check app.js
-      - name: Lint
-        run: npm run lint
-      - name: Run tests
-        run: node --test 'test/*.test.js'
-      - name: Resolve tag
-        id: tag
-        run: |
-          if [ -n "${{ github.event.inputs.tag }}" ]; then
-            tag="${{ github.event.inputs.tag }}"
-          else
-            tag="${GITHUB_REF#refs/tags/}"
-          fi
-          if [[ "$tag" != v* ]]; then
-            tag="v$tag"
-          fi
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
-      - name: Verify version
-        run: |
-          tag="${{ steps.tag.outputs.tag }}"
-          tag_version="${tag#v}"
-          pkg=$(node -p "require('./package.json').version")
-          if [ "$tag_version" != "$pkg" ]; then
-            echo "Tag $tag does not match package.json version $pkg"
-            exit 1
-          fi
-      - name: Prepare release notes
-        run: |
-          tag="${{ steps.tag.outputs.tag }}"
-          mkdir -p dist
-
-          if [ -s RELEASE_NOTES.md ]; then
-            awk -v tag="$tag" '
-              # 标题行不写入正文：GitHub 已把 release 名称（版本号）显示为标题，再印一次会重复。
-              # 同时去掉标题后的前导空行。
-              $0 == "# " tag { found = 1; next }
-              found && /^# v[0-9]+\.[0-9]+\.[0-9]+/ { exit }
-              found && !started && /^[[:space:]]*$/ { next }
-              found { started = 1; print }
-              END { if (!found) exit 1 }
-            ' RELEASE_NOTES.md > dist/release-notes.md || {
-              echo "RELEASE_NOTES.md does not contain a # ${tag} section"
-              exit 1
-            }
-          fi
-      - name: Build single-file bundle
-        run: |
-          mkdir -p dist
-          ver="${{ steps.tag.outputs.tag }}"
-          ver="${ver#v}"
-
-          # 在 app.js 中预先注入版本号（替换 'standalone' 字面量）
-          sed -i "s/^let VERSION = 'standalone'/let VERSION = '${ver}'/" app.js
-          grep -q "let VERSION = '${ver}'" app.js || { echo "version injection failed"; exit 1; }
-
-          # 用 esbuild 把所有 npm 依赖 bundle 进单文件（shebang 由 app.js 头部自带）。
-          # 这样 docker-aria2 等场景下 curl 下来的 aria2b 不需要 node_modules 即可运行。
-          # esbuild 已经作为 devDependency 装好（npm ci 走 actions/setup-node 缓存），
-          # 这里直接调本地版本，避免每次 release 都从 npm registry 拉一遍。
-          npx esbuild app.js \
-            --bundle --platform=node --target=node22 \
-            --format=cjs --legal-comments=inline \
-            --outfile=dist/aria2b
-          chmod +x dist/aria2b
-
-          # 自检：单文件版能在不依赖 node_modules 的环境下跑起来
-          # （cd 到 /tmp 避免意外解析到项目里的 node_modules）
-          rm -rf /tmp/aria2b-selfcheck && mkdir /tmp/aria2b-selfcheck
-          cp dist/aria2b /tmp/aria2b-selfcheck/aria2b
-          (cd /tmp/aria2b-selfcheck && node aria2b -v)
-          (cd /tmp/aria2b-selfcheck && node aria2b -h > /dev/null)
-
-          # npm tarball（供 npm 全局安装的用户）
-          npm pack --silent
-          # 校验文件只写文件名，用户下载后可在同一目录直接 sha256sum -c
-          (cd dist && sha256sum aria2b > aria2b.sha256)
-          sha256sum aria2b-*.tgz > dist/aria2b.tgz.sha256
-      - name: Create GitHub release
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: aria2b-linux-*
+          path: artifacts
+      - name: Validate version, notes, licenses and checksums
+        run: sh docker/package.sh "$GITHUB_REF_NAME" artifacts release
+      - name: Create draft only, preserving the old latest download
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          tag="${{ steps.tag.outputs.tag }}"
-          # 优先用仓库里的 RELEASE_NOTES.md 当前 tag 段落作为 release body；缺失时退回自动生成。
-          # 这样每次发版的更新说明在 commit 里就是 reviewable 的，不依赖 GH 自动归并。
-          if [ -s dist/release-notes.md ]; then
-            gh release create "$tag" \
-              dist/aria2b \
-              aria2b-*.tgz \
-              dist/*.sha256 \
-              --title "$tag" \
-              --notes-file dist/release-notes.md
-          else
-            gh release create "$tag" \
-              dist/aria2b \
-              aria2b-*.tgz \
-              dist/*.sha256 \
-              --title "$tag" \
-              --generate-notes
-          fi
+          options=(--draft --verify-tag --latest=false --title "$GITHUB_REF_NAME" --notes-file release/notes.md)
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then options+=(--prerelease); fi
+          gh release create "$GITHUB_REF_NAME" "${options[@]}" \
+            release/aria2b-linux-* release/build-*.txt release/SHA256SUMS release/LICENSE release/licenses.tar.gz

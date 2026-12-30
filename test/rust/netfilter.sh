@@ -22,7 +22,7 @@ done
 body=$(dd bs=1 count="$size" 2>/dev/null)
 case "$body" in
     *aria2.tellActive*) result='[{"gid":"test"}]' ;;
-    *system.multicall*) result='[[{}],[[{"peerId":"-XL1234-","ip":"198.51.100.8"},{"peerId":"-BN1234-","ip":"2001:db8::8"},{"peerId":"-SD1234-","ip":"192.168.0.1"},{"peerId":"-QD1234-","ip":"::1"}]]]' ;;
+    *system.multicall*) result='[[{}],[[{"peerId":"-XL1234-123456789012","ip":"198.51.100.8"},{"peerId":"-BN1234-123456789012","ip":"2001:db8::8"},{"peerId":"-SD1234-123456789012","ip":"192.168.0.1"},{"peerId":"-QD1234-123456789012","ip":"::1"}]]]' ;;
     *) exit 1 ;;
 esac
 printf 'HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\n\r\n{"result":%s}' "$result"

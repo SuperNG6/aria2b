@@ -1,39 +1,104 @@
-name: CI
-
+name: Rust CI
 on:
   push:
-    branches:
-      - master
-      - main
-      - rust
+    branches: [rust, master, main]
   pull_request:
+  workflow_dispatch:
+    inputs:
+      extended:
+        description: Run isolated netfilter, BT and s6 tests
+        type: boolean
+        default: false
+  workflow_call:
+    inputs:
+      extended:
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
 
 jobs:
-  test:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check, lint and test with the pinned compiler
+        run: |
+          image=$(sed -n 's/^ARG RUST_IMAGE=//p' Dockerfile)
+          docker run --rm -v "$PWD:/work" -w /work "$image" sh -ec '
+            rustup component add rustfmt clippy
+            cargo fmt --all --check
+            cargo clippy --locked --all-targets -- -D warnings
+            cargo test --locked
+          '
+          shellcheck docker/*.sh docker/aria2b.run test/rust/*.sh
+          python3 -m compileall -q test/rust
+
+  musl:
+    runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
-        # Alpine 3.23 自带 22；额外测 24 LTS，覆盖 npm 全局安装场景
-        node: ['22', '24']
-    runs-on: ubuntu-latest
+        include:
+          - platform: linux/amd64
+            arch: amd64
+          - platform: linux/arm64
+            arch: arm64
+          - platform: linux/arm/v7
+            arch: armv7
     steps:
-      - name: Checkout
-        uses: actions/checkout@v6
-      - name: Setup Node
-        uses: actions/setup-node@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          node-version: ${{ matrix.node }}
-          cache: npm
-          cache-dependency-path: npm-shrinkwrap.json
-      - name: Install
-        run: npm ci
-      - name: Syntax check
-        run: node --check app.js
-      - name: Lint
-        run: npm run lint
-      - name: Unit & integration tests
-        run: node --test --test-reporter=spec 'test/*.test.js'
-      - name: CLI smoke test (-h / -v)
+          persist-credentials: false
+      - name: Compile, test and verify static ELF
         run: |
-          node app.js -h
-          node app.js -v
+          docker buildx build --platform "${{ matrix.platform }}" --build-arg RUN_TESTS=1 \
+            --output type=local,dest=dist .
+          (cd dist && sha256sum -c "aria2b-linux-${{ matrix.arch }}.sha256")
+      - name: Test the final executable and Alpine runtime
+        if: matrix.arch == 'amd64'
+        env:
+          ARIA2B_TEST_BIN: dist/aria2b-linux-amd64
+        run: |
+          python3 test/rust/daemon.py
+          docker run --rm --network none -v "$PWD/dist:/dist:ro" alpine:3.25 \
+            /dist/aria2b-linux-amd64 --version
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: aria2b-linux-${{ matrix.arch }}
+          path: dist/
+          if-no-files-found: error
+
+  integration:
+    if: inputs.extended
+    needs: [check, musl]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: aria2b-linux-amd64
+          path: dist
+      - name: Check firewall recovery, real BT transfers and service supervision
+        run: |
+          (cd dist && sha256sum -c aria2b-linux-amd64.sha256)
+          chmod +x dist/aria2b-linux-amd64
+          ARIA2B_TEST_BIN=dist/aria2b-linux-amd64 python3 test/rust/outage.py
+          docker build -f test/rust/Dockerfile -t a2-test .
+          run_isolated() {
+            docker run --rm --network none --cap-add NET_ADMIN \
+              -v "$PWD/test/rust:/tests:ro" \
+              -v "$PWD/dist/aria2b-linux-amd64:/usr/local/bin/aria2b:ro" a2-test "$@"
+          }
+          run_isolated sh /tests/netfilter.sh /usr/local/bin/aria2b
+          run_isolated python3 /tests/kernel.py repair
+          run_isolated python3 /tests/kernel.py stress --rounds 30
+          run_isolated python3 /tests/bit_torrent.py --pending --stalled 0 --rates 32 --interval 1000 --seconds 125
+          run_isolated python3 /tests/bit_torrent.py --rates 10,32 --stalled 2 --piece 262144 --seconds 240
+          sh test/rust/s6.sh dist/aria2b-linux-amd64

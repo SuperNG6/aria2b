@@ -1,17 +1,12 @@
+use crate::command::Runner;
 use crate::{
     Failure,
     config::Config,
     log,
     policy::{self, Ban, Blocked, MAX_BLOCKED_IPS},
 };
-use std::{io, net::IpAddr, process::Stdio, time::Duration};
-use tokio::{
-    io::{AsyncRead, AsyncReadExt},
-    process::Command,
-    time::timeout,
-};
-
-const MAX_SAVE: usize = 32 * 1024 * 1024;
+use std::{fmt::Write, io, net::IpAddr, path::Path};
+use tokio::sync::watch;
 const INSTALL: &str =
     "在 Dockerfile 增加 `apk add --no-cache iptables iptables-legacy ipset` 后重启容器";
 const PERMISSION: &str = "给容器加上 NET_ADMIN 能力（docker run --cap-add=NET_ADMIN，compose 中 cap_add: [NET_ADMIN]）后重启容器";
@@ -24,6 +19,8 @@ enum Kind {
     Permission,
     Nft,
     SetMatch,
+    NoSet,
+    NoRule,
     Other,
 }
 
@@ -61,6 +58,8 @@ impl CommandError {
             "must be root",
         ]) {
             Kind::Permission
+        } else if contains(&["set with the given name does not exist"]) {
+            Kind::NoSet
         } else if contains(&["nf_tables", "generation id"]) {
             Kind::Nft
         } else if contains(&[
@@ -72,17 +71,17 @@ impl CommandError {
         } else {
             Kind::Other
         };
-        let mut lines = stderr.lines().map(str::trim).filter(|s| !s.is_empty());
-        let line = lines
-            .clone()
-            .find(|s| {
-                !s.starts_with("Warning:") && !s.starts_with("Perhaps ") && !s.starts_with("Try `")
-            })
-            .or_else(|| lines.next());
-        let summary = line.map_or_else(
-            || format!("{bin} 执行失败"),
-            |s| s.chars().take(512).collect(),
-        );
+        // 绝不把子进程可控的原文带入日志，连 DEV 模式也只输出固定分类。
+        let detail = match kind {
+            Kind::Permission => "权限不足",
+            Kind::SetMatch => "缺少 xt_set 匹配模块",
+            Kind::Nft => "nft 后端不可用",
+            Kind::NoSet => "找不到指定集合",
+            _ if contains(&["set is full", "hash is full"]) => "集合已满，请核查 maxelem",
+            _ if contains(&["xtables lock"]) => "防火墙正忙",
+            _ => "执行失败",
+        };
+        let summary = format!("{bin} {detail}");
         Self { kind, summary }
     }
 
@@ -96,54 +95,32 @@ impl CommandError {
     }
 }
 
-async fn read_limited(stream: impl AsyncRead + Unpin, limit: usize) -> io::Result<Vec<u8>> {
-    let mut data = Vec::new();
-    stream.take(limit as u64 + 1).read_to_end(&mut data).await?;
-    if data.len() > limit {
-        return Err(io::Error::other("命令输出超出上限"));
+async fn run(runner: &Runner, bin: &str, args: &[&str]) -> Result<String, CommandError> {
+    let out = runner
+        .execute(bin, args, None)
+        .await
+        .map_err(|e| CommandError::from_io(bin, e))?;
+    if out.status.success() {
+        return Ok(out.stdout);
     }
-    Ok(data)
+    let mut e = CommandError::from_stderr(bin, &out.stderr);
+    // -C 还可能是权限、xtables 锁、参数或内核错误，不能一律当作缺规则。
+    if args.first() == Some(&"-C")
+        && out.status.code() == Some(1)
+        && (out.stderr.trim().is_empty()
+            || out.stderr.contains("Bad rule")
+            || out.stderr.contains("does a matching rule exist"))
+    {
+        e.kind = Kind::NoRule;
+    }
+    Err(e)
 }
 
-async fn run(bin: &str, args: &[&str]) -> Result<String, CommandError> {
-    let save = bin == "ipset" && args == ["save"];
-    let mut cmd = Command::new(bin);
-    cmd.args(args)
-        .stdin(Stdio::null())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .stdout(if save { Stdio::piped() } else { Stdio::null() });
-    let operation = async {
-        let mut child = cmd.spawn()?;
-        let output = child.stdout.take();
-        let errors = child
-            .stderr
-            .take()
-            .ok_or_else(|| io::Error::other("无法读取命令错误输出"))?;
-        tokio::try_join!(
-            child.wait(),
-            async {
-                match output {
-                    Some(out) => read_limited(out, MAX_SAVE).await,
-                    None => Ok(Vec::new()),
-                }
-            },
-            read_limited(errors, 64 * 1024)
-        )
-    };
-    let (status, stdout, stderr) = timeout(Duration::from_secs(30), operation)
-        .await
-        .map_err(|_| {
-            CommandError::from_io(bin, io::Error::new(io::ErrorKind::TimedOut, "命令超时"))
-        })?
-        .map_err(|e| CommandError::from_io(bin, e))?;
-    if !status.success() {
-        let stderr = String::from_utf8_lossy(&stderr);
-        log::debug(format_args!("{bin} {args:?}：{stderr}"));
-        return Err(CommandError::from_stderr(bin, &stderr));
+impl From<CommandError> for Failure {
+    fn from(e: CommandError) -> Self {
+        let fix = e.fix();
+        Self::new(e.summary, fix)
     }
-    Ok(String::from_utf8(stdout)
-        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
 }
 
 #[derive(Clone, Copy)]
@@ -169,7 +146,6 @@ const V6: Family = Family {
 struct Backend {
     family: Family,
     bin: &'static str,
-    nft_fallback: bool,
 }
 
 impl Family {
@@ -200,36 +176,28 @@ impl Family {
         )
     }
 
-    async fn probe(self) -> Result<Backend, Failure> {
+    async fn probe(self, runner: &Runner) -> Result<Backend, Failure> {
         let args = ["-L", "INPUT", "-n"];
-        let Err(default_error) = run(self.default, &args).await else {
+        let Err(default_error) = run(runner, self.default, &args).await else {
             return Ok(Backend {
                 family: self,
                 bin: self.default,
-                nft_fallback: false,
             });
         };
-        if let Err(e) = run(self.legacy, &args).await {
+        if let Err(e) = run(runner, self.legacy, &args).await {
             return Err(self.failure(default_error, e));
-        }
-        let nft_fallback = default_error.kind == Kind::Nft;
-        if !nft_fallback {
-            log::info(format_args!(
-                "默认的 {} 无法使用（{}），已切换到 {}",
-                self.default, default_error.summary, self.legacy
-            ));
         }
         Ok(Backend {
             family: self,
             bin: self.legacy,
-            nft_fallback,
         })
     }
 }
 
 impl Backend {
-    async fn rule(&self, action: &str) -> Result<String, CommandError> {
+    async fn rule(&self, runner: &Runner, action: &str) -> Result<String, CommandError> {
         run(
+            runner,
             self.bin,
             &[
                 action,
@@ -246,20 +214,16 @@ impl Backend {
         .await
     }
 
-    async fn setup(&self, existing: bool, seconds: u64) -> Result<(), CommandError> {
+    async fn ensure(
+        &self,
+        runner: &Runner,
+        existing: bool,
+        flush: bool,
+        seconds: u64,
+    ) -> Result<(), CommandError> {
         let Family { set, number, .. } = self.family;
         let bin = self.bin;
-        if existing {
-            // 上次在 create 和 -I 之间退出时，只补规则，不动集合。
-            if self.rule("-C").await.is_err() {
-                self.rule("-I").await?;
-                log::info(format_args!(
-                    "已补装 {bin} 规则（{set} 引用，前次启动可能被中断）"
-                ));
-            }
-        } else {
-            let _ = self.rule("-D").await;
-            let _ = run("ipset", &["destroy", set]).await;
+        if !existing {
             let timeout = seconds.to_string();
             let limit = MAX_BLOCKED_IPS.to_string();
             let mut args = vec![
@@ -268,192 +232,287 @@ impl Backend {
             if number == 6 {
                 args.extend(["family", "inet6"]);
             }
-            run("ipset", &args).await?;
-            self.rule("-I").await?;
+            run(runner, "ipset", &args).await?;
+        } else if flush {
+            run(runner, "ipset", &["flush", set]).await?;
+        }
+        if let Err(e) = self.rule(runner, "-C").await {
+            if e.kind != Kind::NoRule {
+                return Err(e);
+            }
+            self.rule(runner, "-I").await?;
+            if existing {
+                log::info(format_args!("已补装 {bin} 规则（{set}）"));
+            }
+        }
+        if !existing {
             log::info(format_args!("已初始化 {set}（IPv{number}，使用 {bin}）"));
         }
         Ok(())
     }
+}
 
-    async fn initialize(
-        &self,
+impl Family {
+    async fn reconcile(
+        self,
+        runner: &Runner,
+        backend: &mut Option<Backend>,
         config: &Config,
         flush: bool,
-        snapshot: &str,
-    ) -> Result<bool, Failure> {
-        let existing = !flush
-            && snapshot.lines().any(|line| {
-                let mut fields = line.split_ascii_whitespace();
-                fields.next() == Some("create") && fields.next() == Some(self.family.set)
-            });
-        self.setup(existing, config.timeout).await.map_err(|e| {
-            let fix = e.fix();
-            let reason = match e.kind {
-                Kind::Permission => format!("没有操作防火墙的权限（{}）", e.summary),
-                Kind::SetMatch => format!("当前内核不支持 {} 的 ipset 匹配（xt_set）", self.bin),
-                _ => e.summary,
-            };
-            Failure::new(reason, fix)
-        })?;
-        Ok(existing)
-    }
-}
-
-fn disable_ipv6(config: &mut Config, failure: Failure) {
-    config.ipv6 = false;
-    if failure.fix == INSTALL {
-        log::warn(format_args!(
-            "IPv6 封禁未启用（IPv4 不受影响）：{}。如需 IPv6 封禁，{}。",
-            failure.reason, failure.fix
-        ));
-    } else {
-        log::info(format_args!(
-            "IPv6 封禁未启用：{}，仅启用 IPv4 封禁",
-            failure.reason
-        ));
-    }
-}
-
-fn restore(snapshot: &str, v4: bool, v6: bool, seconds: u64) -> Blocked {
-    let mut blocked = Blocked::default();
-    for line in snapshot.lines() {
-        if blocked.len() >= MAX_BLOCKED_IPS {
-            break;
-        }
-        let mut fields = line.split_ascii_whitespace();
-        if fields.next() != Some("add") {
-            continue;
-        }
-        let set = fields.next();
-        if !(v4 && set == Some(V4.set) || v6 && set == Some(V6.set)) {
-            continue;
-        }
-        let Some(ip) = fields.next().and_then(|s| s.parse::<IpAddr>().ok()) else {
-            continue;
+        cache: &mut Blocked,
+    ) -> Result<(), Failure> {
+        let snapshot = match run(runner, "ipset", &["save", self.set]).await {
+            Ok(raw) => Some(raw),
+            Err(e) if e.kind == Kind::NoSet => None,
+            Err(e) => {
+                return Err(Failure::new(
+                    format!("ipset 无法使用：{}", e.summary),
+                    e.fix(),
+                ));
+            }
         };
-        let remain = fields
-            .skip_while(|&s| s != "timeout")
-            .nth(1)
-            .and_then(|s| s.parse().ok())
-            .filter(|&n| n > 0)
-            .unwrap_or(seconds);
-        blocked.remember(ip, remain);
+        if let Some(raw) = &snapshot {
+            self.validate(raw)?;
+        }
+        let probing = backend.is_none();
+        let b = match backend.take() {
+            Some(b) => b,
+            None => self
+                .probe(runner)
+                .await
+                .map_err(|e| e.context(&format!("IPv{} 防火墙不可用", self.number)))?,
+        };
+        b.ensure(runner, snapshot.is_some(), flush, config.timeout)
+            .await
+            .map_err(|e| {
+                if e.kind == Kind::SetMatch {
+                    Failure::new(
+                        format!("当前内核不支持 {} 的 ipset 匹配（xt_set）", b.bin),
+                        e.fix(),
+                    )
+                } else {
+                    Failure::from(e)
+                }
+            })?;
+        if probing && b.bin == self.legacy {
+            log::info(format_args!("已切换到 {}", b.bin));
+        }
+        *backend = Some(b);
+        if !flush && let Some(raw) = snapshot {
+            self.restore(&raw, cache);
+        }
+        Ok(())
     }
-    blocked
-}
 
-pub async fn initialize(config: &mut Config, flush: bool) -> Result<Blocked, Failure> {
-    let snapshot = run("ipset", &["save"])
-        .await
-        .map_err(|e| Failure::new(format!("ipset 无法使用：{}", e.summary), e.fix()))?;
-    let v4 = V4
-        .probe()
-        .await
-        .map_err(|e| e.context("IPv4 防火墙不可用"))?;
-    let v6 = if config.ipv6 {
-        match V6.probe().await {
-            Ok(b) => Some(b),
-            Err(e) => {
-                disable_ipv6(config, e);
-                None
+    fn validate(self, raw: &str) -> Result<(), Failure> {
+        if let Some(header) = raw.lines().next() {
+            let mut fields = header.split_ascii_whitespace();
+            let family = if self.number == 6 { "inet6" } else { "inet" };
+            if fields.next() == Some("create")
+                && fields.next() == Some(self.set)
+                && fields.next() == Some("hash:ip")
+                && fields
+                    .clone()
+                    .skip_while(|&s| s != "family")
+                    .nth(1)
+                    .unwrap_or("inet")
+                    == family
+                && fields.any(|s| s == "timeout")
+            {
+                return Ok(());
             }
         }
-    } else {
-        None
-    };
-    let switched = std::iter::once(&v4)
-        .chain(&v6)
-        .filter(|b| b.nft_fallback)
-        .map(|b| b.bin)
-        .collect::<Vec<_>>();
-    if !switched.is_empty() {
-        log::info(format_args!(
-            "检测到当前内核不支持 nft 防火墙后端，已切换到 {}",
-            switched.join(" / ")
-        ));
+        Err(Failure::new(
+            format!("{} 类型、地址族或 timeout 不兼容", self.set),
+            "检查同名集合，确认用途后手动迁移，程序不会销毁已有集合",
+        ))
     }
 
-    let keep4 = v4
-        .initialize(config, flush, &snapshot)
-        .await
-        .map_err(|e| e.context("IPv4 防火墙初始化失败"))?;
-    let keep6 = if let Some(b) = v6 {
-        match b.initialize(config, flush, &snapshot).await {
-            Ok(keep) => keep,
-            Err(e) => {
-                disable_ipv6(config, e);
-                false
+    fn restore(self, raw: &str, cache: &mut Blocked) {
+        for line in raw.lines() {
+            if cache.len() >= MAX_BLOCKED_IPS {
+                break;
+            }
+            let mut fields = line.split_ascii_whitespace();
+            if fields.next() != Some("add") || fields.next() != Some(self.set) {
+                continue;
+            }
+            let Some(ip) = fields.next().and_then(|s| s.parse::<IpAddr>().ok()) else {
+                continue;
+            };
+            if ip.is_ipv6() != (self.number == 6) {
+                continue;
+            }
+            if let Some(seconds) = fields
+                .skip_while(|&s| s != "timeout")
+                .nth(1)
+                .and_then(|s| s.parse::<u64>().ok())
+            {
+                // 0 是永久条目，只在下一轮校准前缓存。
+                cache.remember(ip, if seconds == 0 { 120 } else { seconds });
             }
         }
-    } else {
-        false
-    };
-    let blocked = restore(&snapshot, keep4, keep6, config.timeout);
-    if blocked.len() > 0 {
-        log::info(format_args!(
-            "已从 ipset 同步 {} 个已封禁 IP 到本地缓存",
-            blocked.len()
-        ));
     }
-    Ok(blocked)
 }
 
-pub async fn block(config: &Config, blocked: &mut Blocked, ban: Ban) {
-    let ip = ban.ip;
-    if !policy::eligible(ip, config.ipv6) || blocked.contains(ip) {
-        return;
+pub struct Firewall {
+    runner: Runner,
+    pub blocked: Blocked,
+    v4: Option<Backend>,
+    v6: Option<Backend>,
+    degraded: bool,
+}
+
+impl Firewall {
+    pub fn new(stop: watch::Receiver<bool>) -> Self {
+        Self {
+            runner: Runner(stop),
+            blocked: Blocked::default(),
+            v4: None,
+            v6: None,
+            degraded: false,
+        }
     }
-    let set = if ip.is_ipv6() { V6.set } else { V4.set };
-    let seconds = config.timeout;
-    match run(
-        "ipset",
-        &[
-            "add",
-            "-exist",
-            set,
-            &ip.to_string(),
-            "timeout",
-            &seconds.to_string(),
-        ],
-    )
-    .await
-    {
-        Ok(_) => {
-            blocked.remember(ip, seconds);
-            log::event(format_args!(
-                "已封禁 IP：{ip}（客户端：{}，时长：{seconds}s）",
-                ban.label
+
+    pub fn ipv6(&self) -> bool {
+        self.v6.is_some()
+    }
+
+    pub async fn reconcile(&mut self, config: &Config, flush: bool) -> Result<(), Failure> {
+        let mut cache = Blocked::default();
+        V4.reconcile(&self.runner, &mut self.v4, config, flush, &mut cache)
+            .await?;
+        if config.ipv6 && Path::new("/proc/net/if_inet6").exists() {
+            match V6
+                .reconcile(&self.runner, &mut self.v6, config, flush, &mut cache)
+                .await
+            {
+                Ok(()) => {
+                    if self.degraded {
+                        log::info("IPv6 封禁已恢复");
+                    }
+                    self.degraded = false;
+                }
+                Err(e) => self.degrade(e),
+            }
+        } else {
+            self.v6 = None;
+        }
+        self.blocked = cache;
+        Ok(())
+    }
+
+    fn degrade(&mut self, e: Failure) {
+        self.v6 = None;
+        if !self.degraded && !self.runner.stopping() {
+            log::info(format_args!(
+                "IPv6 封禁未启用：{}，仅启用 IPv4，稍后自动重试。{}",
+                e.reason, e.fix
             ));
         }
-        Err(e) => log::warn(format_args!("封禁失败：{ip} {}", e.summary)),
+        self.degraded = true;
+    }
+
+    pub async fn block(&mut self, config: &Config, bans: &[Ban]) -> Result<(), Failure> {
+        if bans.is_empty() {
+            return Ok(());
+        }
+        let v4 = self.write_family(config, bans, V4).await;
+        if self.ipv6()
+            && let Err(e) = self.write_family(config, bans, V6).await
+        {
+            // IPv6 集合可能在两次健康检查之间被删除。继续 IPv4，重探时再同步。
+            self.degrade(e);
+        }
+        v4
+    }
+
+    async fn write_family(
+        &mut self,
+        config: &Config,
+        bans: &[Ban],
+        family: Family,
+    ) -> Result<(), Failure> {
+        let mut count = 0;
+        for chunk in bans.chunks(1024) {
+            if self.runner.stopping() {
+                break;
+            }
+            let mut input = String::new();
+            let mut accepted = Vec::new();
+            for ban in chunk {
+                let ip = ban.ip;
+                if ip.is_ipv6() != (family.number == 6)
+                    || !policy::eligible(ip, self.ipv6())
+                    || self.blocked.contains(ip)
+                {
+                    continue;
+                }
+                let set = family.set;
+                let _ = writeln!(&mut input, "add {set} {ip} timeout {}", config.timeout);
+                accepted.push(ban);
+            }
+            if accepted.is_empty() {
+                continue;
+            }
+            let out = self
+                .runner
+                .execute("ipset", &["restore", "-exist"], Some(input.as_bytes()))
+                .await
+                .map_err(|e| CommandError::from_io("ipset", e))?;
+            if !out.status.success() {
+                return Err(CommandError::from_stderr("ipset", &out.stderr).into());
+            }
+            for ban in accepted {
+                self.blocked.remember(ban.ip, config.timeout);
+                count += 1;
+                if bans.len() <= 8 {
+                    log::event(format_args!(
+                        "已封禁 IP：{}（客户端：{}，时长：{}s）",
+                        ban.ip, ban.label, config.timeout
+                    ));
+                }
+            }
+        }
+        if bans.len() > 8 && count > 0 {
+            log::event(format_args!(
+                "批量封禁 {count} 个 IPv{} 地址，时长 {}s",
+                family.number, config.timeout
+            ));
+        }
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
-    fn restore_only_kept_sets_and_valid_ips() {
-        let snapshot = "create bt_blacklist hash:ip
-            add unrelated 198.51.100.1 timeout 60
-            add bt_blacklist6 2001:db8::1 timeout 600
-            add bt_blacklist 198.51.100.2 timeout 0
-            add bt_blacklist invalid timeout 20
-            add bt_blacklist 198.51.100.3 timeout 12
-            add bt_blacklist_suffix 198.51.100.4 timeout 5";
-        for (v4, v6, n) in [
-            (false, false, 0),
-            (true, false, 2),
-            (false, true, 1),
-            (true, true, 3),
-        ] {
-            let b = restore(snapshot, v4, v6, 7200);
-            assert_eq!(b.len(), n);
-            assert_eq!(b.contains("2001:db8::1".parse().unwrap()), v6);
-            assert_eq!(b.contains("198.51.100.2".parse().unwrap()), v4);
-            assert_eq!(b.contains("198.51.100.3".parse().unwrap()), v4);
-        }
+    fn only_restore_the_right_family_and_reject_incompatible_headers() {
+        let mut cache = Blocked::default();
+        let snapshot = "create bt_blacklist hash:ip family inet timeout 60
+add unrelated 198.51.100.1 timeout 60
+add bt_blacklist6 2001:db8::1 timeout 600
+add bt_blacklist 198.51.100.2 timeout 0
+add bt_blacklist invalid timeout 20
+add bt_blacklist 198.51.100.3 timeout 12
+add bt_blacklist 2001:db8::2 timeout 12
+add bt_blacklist_suffix 198.51.100.4 timeout 5";
+        V4.validate(snapshot).unwrap();
+        assert!(V6.validate(snapshot).is_err());
+        assert!(
+            V4.validate("create bt_blacklist hash:net timeout 60")
+                .is_err()
+        );
+        assert!(
+            V4.validate("create bt_blacklist hash:ip family inet6 timeout 60")
+                .is_err()
+        );
+        assert!(V4.validate("create bt_blacklist hash:ip").is_err());
+        V4.restore(snapshot, &mut cache);
+        assert_eq!(cache.len(), 2);
+        assert!(cache.contains("198.51.100.2".parse().unwrap()));
+        assert!(cache.contains("198.51.100.3".parse().unwrap()));
     }
 
     #[test]
@@ -467,33 +526,13 @@ mod tests {
         };
         let denied =
             || err("(nf_tables): Could not fetch rule set generation id: Permission denied");
-        assert_eq!(
-            nft().summary,
-            "(nf_tables): Could not fetch rule set generation id"
-        );
+        assert_eq!(nft().summary, "iptables nft 后端不可用");
+        assert!(!err("token:must-not-leak").summary.contains("must-not-leak"));
         assert_eq!(V4.failure(nft(), missing()).fix, INSTALL);
         assert_eq!(V4.failure(denied(), missing()).fix, PERMISSION);
         assert_eq!(V4.failure(nft(), denied()).fix, PERMISSION);
         assert_ne!(V6.failure(nft(), err("unknown")).fix, INSTALL);
         assert!(err("Couldn't load match `set'").fix().contains("xt_set"));
         assert_eq!(err("Operation not permitted").kind, Kind::Permission);
-    }
-
-    #[tokio::test]
-    async fn snapshot_limit_is_inclusive() {
-        assert_eq!(MAX_SAVE, 32 * 1024 * 1024);
-        let input = vec![b'x'; 2 * 1024 * 1024];
-        assert_eq!(
-            read_limited(input.as_slice(), input.len())
-                .await
-                .unwrap()
-                .len(),
-            input.len()
-        );
-        assert!(
-            read_limited(input.as_slice(), input.len() - 1)
-                .await
-                .is_err()
-        );
     }
 }

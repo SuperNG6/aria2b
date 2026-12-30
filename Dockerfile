@@ -9,6 +9,7 @@ RUN --mount=type=bind,source=docker,target=/scripts \
     --mount=type=secret,id=ca_bundle,target=/etc/ssl/certs/ca-certificates.crt \
     sh /scripts/musl.sh setup
 
+ARG RUST_IMAGE
 ARG RUN_TESTS=0
 # 源码、编译中间产物、可选的代理 CA 均不写入镜像层。
 RUN --mount=type=bind,target=/work,rw \

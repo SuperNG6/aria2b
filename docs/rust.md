@@ -1,124 +1,142 @@
-# aria2b Rust 版使用指南
+# 构建、部署与回滚
 
-`2.2.9-rust.1` 是针对 Linux 的试用版。守护进程和扫描策略均由 Rust 实现。它与原来的 aria2c 共享网络命名空间，沿用同一份 aria2.conf。无需安装 Node.js、npm、Rust 运行时或 OpenSSL 动态库。
+适用于 v3.0.0 候选源码。此分支不向 docker-aria2 仓库写入变更。下载名由架构决定，旧 `releases/latest/download/aria2b` 是 v2 脚本入口，不可直接替换成某个架构的 ELF。
 
 ## 构建
 
-在仓库根目录执行。Dockerfile 最后一阶段用于导出文件，使用 Buildx 的本地输出即可。
-
-| 设备 | Buildx 平台 | 文件 |
-|---|---|---|
-| x86-64 Linux、常见 Intel/AMD NAS | `linux/amd64` | `aria2b-linux-amd64` |
-| 64 位 ARM Linux | `linux/arm64` | `aria2b-linux-arm64` |
-| 32 位 ARMv7，硬浮点 ABI | `linux/arm/v7` | `aria2b-linux-armv7` |
+在仓库根目录用 Docker Buildx 构建。三个目标使用同一份源码、[Dockerfile](../Dockerfile) 中固定索引的官方 Rust 和 Cargo.lock。运行时不需要 Rust、Node.js、Python、OpenSSL 动态库或数据库。使用 systemd 或容器提供 ipset、iptables、按需的 legacy/IPv6、时区和可信 CA。单独运行程序不需要 Docker。
 
 ```sh
-# 仅构建本机所需平台时，保留对应的一项即可。
-for platform in linux/amd64 linux/arm64 linux/arm/v7; do
-    docker buildx build --platform "$platform" --build-arg RUN_TESTS=1 \
-        --output type=local,dest=dist . || exit 1
+set -eu
+for spec in amd64:amd64 arm64:arm64 arm/v7:armv7; do
+    platform=${spec%:*}
+    name=aria2b-linux-${spec#*:}
+    docker buildx build --platform "linux/$platform" --build-arg RUN_TESTS=1 \
+        --output "type=local,dest=artifacts/$name" .
+    (cd "artifacts/$name" && sha256sum -c "$name.sha256")
 done
-(cd dist && sha256sum -c aria2b-linux-*.sha256)
+sh docker/package.sh v3.0.0 artifacts dist
+(cd dist && sha256sum -c SHA256SUMS)
 ```
 
-导出目录中包含可执行文件、同名 SHA-256 校验文件、项目许可 `LICENSE` 和依赖声明 `licenses/`。运行时只需安装对应架构的一个可执行文件。重新分发时附上许可和声明。
+打包要求输出目录尚未创建，避免把旧文件混入同一版本。仅构建单平台时可直接运行 `docker buildx build --platform linux/amd64 --build-arg RUN_TESTS=1 --output type=local,dest=dist .`，检查同名校验文件。CI 下载的压缩包解压后需恢复可执行权限。
 
-默认使用 [Docker Hub 官方 rust:latest](https://hub.docker.com/_/rust) 的固定快照。首次构建需联网下载 Debian 软件包、Rust 标准库和 Cargo.lock 中的依赖。构建机使用本机编译器，跨架构时由目标 GCC 编译 C 依赖，由 Rust 自带的 LLD 和 musl 完成静态链接。QEMU 只运行目标程序和测试。所有构建都会检查 ELF 动态依赖和 `-h`、`-v`，`RUN_TESTS=1` 额外运行目标平台的 Rust 测试。
+| 平台 | Rust 目标 | 目标程序执行方式 |
+|---|---|---|
+| linux/amd64 | x86_64-unknown-linux-musl | 在 amd64 原生运行 |
+| linux/arm64 | aarch64-unknown-linux-musl | 原生或 qemu-aarch64 |
+| linux/arm/v7 | armv7-unknown-linux-musleabihf | 原生或 qemu-arm，要求硬浮点 ABI |
 
-如需主动更新工具链，先运行 `docker buildx imagetools inspect docker.io/library/rust:latest`，核对新版本和多架构索引摘要。在三个构建中传入相同的 `--build-arg RUST_IMAGE=docker.io/library/rust:latest@sha256:<索引摘要>`，验证后再更新 Dockerfile。若企业代理使用私有 CA，可传 `--secret id=ca_bundle,src=/etc/ssl/certs/ca-certificates.crt` 指定包含该 CA 的 PEM 信任库，仅供构建阶段使用。
+构建使用本机编译器。跨架构时，C 依赖用目标 GCC，最终链接使用 Rust 的 musl 和 LLD。检查 ELF Machine、INTERP、NEEDED，执行帮助、版本与目标测试。每个二进制配同名 SHA-256，记录编译器、目标、基础镜像、锁文件及 Debian 工具版本。重新分发时带上 LICENSE 和 licenses.tar.gz。
 
-## 安装与试运行
+升级工具链前运行 `docker buildx imagetools inspect docker.io/library/rust:latest`，核对稳定版本和多架构索引，再同时更改三个目标的构建基准。固定基础镜像和锁文件并未冻结 Debian 镜像站。复现时还要核对 build-*.txt 和文件摘要。企业代理可传 `--secret id=ca_bundle,src=/etc/ssl/certs/ca-certificates.crt`，构建不会把该文件打入分发包。
 
-1. 在与 aria2c 相同的网络命名空间准备 ipset、iptables、IPv6 所需的 ip6tables 和宿主机内核模块。Alpine 可用 `apk add --no-cache ipset iptables iptables-legacy ca-certificates tzdata`。容器授予 `NET_ADMIN`，不需要特权模式。使用 host 网络时会影响宿主机的 INPUT 流量。
-2. 校验对应的 SHA-256。若从 CI 的压缩包取出文件，安装时恢复执行权限。保留原有镜像或可执行文件及 Node.js 环境，停止旧版服务。以下命令以 amd64 为例。
+## docker-aria2 试装
 
-   ```sh
-   (cd dist && sha256sum -c aria2b-linux-amd64.sha256)
-   install -m 755 dist/aria2b-linux-amd64 /usr/local/bin/aria2b
-   aria2b -v
-   aria2b -h
-   ```
+下游核对基线为 [SuperNG6/docker-aria2@6653a99](https://github.com/SuperNG6/docker-aria2/tree/6653a993b2672c3179adaca1ee81c5eaa8a4113c)。`40-config` 在容器初始化时处理 CRA2B，`false` 会清除带 restart-aria2b 标记的任务。只在正在运行的 shell 里设置变量不会更新 crontab。
 
-3. 继续使用原来的启动命令。配置中包含 RPC 信息时，使用 `aria2b -c /config/aria2.conf`。若密钥由容器环境提供，使用下面的形式，以免开头的连字符被当成参数名。
+### 只读挂载验证
 
-   ```sh
-   aria2b -c /config/aria2.conf -u "$RPC_URL" --secret="$SECRET"
-   ```
-
-4. 确认日志出现「aria2b 已启动」，并检查后续是否有 RPC 错误。启动提示表明防火墙初始化已完成。正常情况下，`ipset list bt_blacklist` 能看到集合，`iptables -S INPUT` 中存在引用它的 DROP 规则。启用 IPv6 时再检查 `bt_blacklist6` 和 `ip6tables -S INPUT`。无命中时集合可以为空。
-
-### docker-aria2 集成
-
-试用现有镜像时，先校验二进制，然后把对应平台的文件只读挂载到 `/usr/local/bin/aria2b`。例如，以下片段加入现有 Compose 服务，保留它的其他挂载和环境变量。
+先记录在用镜像的不可变摘要、Compose 配置、原服务路径和版本，备份配置目录并保护密钥。校验目标文件，确认没有同一网络命名空间中的第二个实例。将下列片段合并到原服务，保留其余配置、网络和数据卷，重建容器。
 
 ```yaml
 services:
   aria2:
-    cap_add:
-      - NET_ADMIN
+    cap_add: [NET_ADMIN]
+    environment:
+      A2B: "true"
+      CRA2B: "false"
+      A2B_DISABLE_LOG: "false"
     volumes:
       - ./dist/aria2b-linux-amd64:/usr/local/bin/aria2b:ro
 ```
 
-s6 的服务路径和参数可以保持不变。构建自己的多架构镜像时，按 Docker 的 `TARGETARCH` 选包，`arm` 且 `TARGETVARIANT=v7` 选择 `armv7`。其他未列出架构要报错，避免装错文件。确认其他服务不再依赖 Node.js 后，才从镜像的安装列表中移除 nodejs。当前分支没有修改下游仓库或正式发布入口。
+沿用原 s6 脚本时仍会通过 `-s` 传参，进程列表可能暴露密钥，镜像也仍有 Node.js。试装时不要把容器环境、完整进程参数、RPC 请求或全量日志贴到公开渠道。
 
-### 配置、故障和回滚
+### 移除 Node.js 的试验镜像
 
-- 完整参数见 [README 配置表](../README.md#配置)。默认值、系统 IPv6 探测、aria2.conf、CLI 依次生效。每轮扫描结束后默认等待 5 秒再启动下一轮，不需要额外的数据库。
-- HTTPS 默认验证非本地服务端。localhost、合法的 127.0.0.0/8 和 ::1 自签环境默认跳过校验。可设 `ab-rpc-no-verify=false` 强制校验。TLS 材料使用 PEM 文件路径或整份 PEM 的一次 Base64 编码。使用双向 TLS 时同时提供证书和私钥。Rust 版使用 rustls，若旧服务器仅支持过时的 TLS 版本，应先升级并验证连接。
-- 时间和计数参数请使用十进制正整数。无进度判定继续按上传速度和配置间隔估算上传量，日志中的分片数量不代表实际传输字节数。
-- RPC 故障按指数退避，最长 60 秒。显式配置错误、ipset 不可用或 IPv4 初始化失败会暂停扫描并保持进程存活，避免 s6 重启循环。根据中文提示修复后重启服务。IPv6 单独失败时 IPv4 仍可用。
-- 用 SIGTERM、SIGINT 或 SIGHUP 让进程退出。重启会同步已有集合及剩余有效期，并补装缺失规则。未触发封禁的无进度计数只保存在内存。
-- `aria2b --flush` 是**清空并重建受管集合和规则**的一次性维护操作，失败返回非零。仅在确实需要清空封禁时使用。升级和回滚无需执行它。
-- 回滚时停止 Rust 服务，移除挂载或恢复 v2.2.9 镜像、脚本和 Node.js。用原配置重新启动，核对同步日志、规则和 RPC。回滚会保留尚未过期的封禁。
+[Dockerfile.aria2](../docker/Dockerfile.aria2) 以固定的 a2b 变体为基础，校验本地文件、卸载 nodejs、替换服务入口并设 CRA2B=false，不需要创建 GitHub Release。请先确认当前镜像中的其他扩展不依赖 Node.js。下例在 amd64 上运行，其他架构构建时需原生主机或配置好对应构建模拟器。
 
-## 开发与验证
+```sh
+docker buildx build --platform linux/amd64 --build-context artifacts=./dist \
+  -f docker/Dockerfile.aria2 --load -t local/aria2b:s6v2 .
+docker buildx build --platform linux/amd64 --build-context artifacts=./dist \
+  --build-arg ARIA2_IMAGE=superng6/aria2:a2b-latest-s6v3@sha256:471743adbbc02898f325e201a647cd3e68d47bc22860022f7f82bc604d7281a9 \
+  -f docker/Dockerfile.aria2 --load -t local/aria2b:s6v3 .
+```
+
+[服务入口](../docker/aria2b.run) 保留 A2B、PORT、SECRET、A2B_DISABLE_LOG 和本地 HTTPS 选择，通过 ARIA2B_RPC_SECRET 传递密钥。启动时无需 curl 探测，RPC 未就绪由程序自动恢复。下游正式集成时直接从 a2b 变体的安装列表移除 nodejs，以免将旧运行时保留在基础镜像层。按 TARGETARCH、TARGETVARIANT 选择受信任的固定版本文件和摘要，未知架构构建失败。standard 变体保持不变。更新下游的构建版本戳、Compose 示例、启动说明和断言。保持旧 v2 镜像可用，待下游迁移完成再评估 GitHub latest。
+
+### 验收与回滚
+
+```sh
+docker exec aria2 aria2b -v
+docker exec aria2 s6-svstat /var/run/s6/services/aria2b
+docker exec aria2 sh -c 'crontab -l 2>/dev/null | grep restart-aria2b || true'
+docker exec aria2 iptables -S INPUT
+docker exec aria2 ipset list bt_blacklist -t
+```
+
+1. 无重启任务、仅一个受管实例、INPUT 对应规则恰好一条。启用 IPv6 时同样检查 ip6tables 和 bt_blacklist6。不要把进程存活或单条启动提示当成有效扫描证明，临时开启 DEV，确认连续成功、真实 Peer 转移、没有异常重试。记录 PID 与 /proc 启动时钟。
+2. 先在隔离容器验证规则丢失、集合清空和 aria2c 重启。生产环境不要为测试而删除规则。保留灰度期间的 RSS、FD、扫描耗时、误封、实际流量、恢复时间和异常日志，检查至少跨过两小时窗口。
+3. 遇到误封、流量中断、扫描停止或进程反复重启时，停掉候选服务，取消只读覆盖或恢复此前保存的镜像摘要和配置。恢复 v2.2.9 原脚本、Node.js 和原先的 CRA2B 值，重建容器。若原脚本使用 `-s` 而密钥以连字符开头，应改为 `--secret="$SECRET"` 或受控配置文件。
+4. 原位切换可以保留有效的内核封禁。**重建容器且使用独立网络命名空间时，旧命名空间销毁会丢失集合**。不要把测试中的原位回滚当成跨命名空间持久化保证。检查规则、首轮 RPC 和剩余期限。回滚不自动清空名单，确认误封后单独 `ipset del`。需修订同名集合类型或容量时先评估其他使用者，程序不会自行销毁。
+
+## 普通 Linux 与 systemd
+
+例如将下列内容保存为 `/etc/systemd/system/aria2b.service`。按实际路径调整。非 root 服务帐号还需有读配置、命令执行与 xtables 锁权限。将 RPC 限制在可信网络，配置文件建议仅服务帐号可读。
+
+```ini
+[Unit]
+Description=aria2b BT peer filter
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/aria2b -c /etc/aria2/aria2.conf
+Restart=on-failure
+RestartSec=15s
+TimeoutStopSec=10s
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target
+```
+
+用 `systemctl daemon-reload` 和 `systemctl enable --now aria2b` 启用。不要再叠加 cron 或独立守护程序。
+
+## 本地测试
 
 ```sh
 cargo fmt --all --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
-cargo build --locked --release
-
-# 进程级兼容测试需要 Node.js 22 或 24 和 openssl，使用临时目录中的模拟命令。
-ARIA2B_TEST_BIN=target/release/aria2b node --test \
-    test/cli.test.js test/startup.test.js test/rust/daemon.test.js
-
-# 运行原版基线
-npm ci
-npm run check && npm run lint && npm test
+export ARIA2B_TEST_BIN="$PWD/dist/aria2b-linux-amd64"
+python3 test/rust/daemon.py
+python3 test/rust/outage.py
+python3 test/rust/soak.py "$ARIA2B_TEST_BIN" /path/to/new-results --seconds 86400 --peers 10000 --churn --faults
 ```
 
-需要验证内核规则时，可在支持 IPv4、IPv6、ip_set 和 xt_set 的 Linux 主机上运行以下隔离测试。示例使用 amd64 产物，适合相同架构的 Docker 主机。只把测试脚本和构建目录挂载到容器。
+主机测试仅用 Python 标准库、本地 OpenSSL 工具、/proc 与隔离的 PATH 替身。soak 要求结果目录不存在，定时输出 metrics.csv 和 scan.log。其他负载使用 0、1000、5000，固定负载去掉 churn 和 faults。用 `python3 test/rust/report.py soak /path/to/new-results` 独立重算内存、时钟、FD、扫描与恢复统计。仅重放历史性能对照需要另备 Node.js 和 `git show 15b13b4:app.js`，两端都加 `--compare`，v2 将二进制位置改成 app.js 并加 `--node "$(command -v node)"`。
+
+下列操作仅用于**一次性、无外部网卡的新测试容器**。脚本会在该网络命名空间内修改规则。不要改成 host 网络，也不需要 privileged。
 
 ```sh
-docker build -t aria2b-netfilter-test - <<'DOCKER'
-FROM alpine:3.25
-RUN apk add --no-cache ipset iptables iptables-legacy
-DOCKER
-
-docker run --rm --network none --cap-add NET_ADMIN \
-    -v "$PWD/dist:/dist:ro" -v "$PWD/test/rust/netfilter.sh:/verify.sh:ro" \
-    aria2b-netfilter-test sh /verify.sh /dist/aria2b-linux-amd64
+docker build -t a2-test -f test/rust/Dockerfile .
+run_isolated() {
+  docker run --rm --network none --cap-add NET_ADMIN \
+    -v "$PWD/test/rust:/tests:ro" -v "$ARIA2B_TEST_BIN:/usr/local/bin/aria2b:ro" a2-test "$@"
+}
+run_isolated sh /tests/netfilter.sh /usr/local/bin/aria2b
+run_isolated python3 /tests/kernel.py repair
+run_isolated python3 /tests/kernel.py stress --rounds 120
+run_isolated python3 /tests/bit_torrent.py --rates 32 --stalled 20 --piece 262144 --seconds 720 --trace
+sh test/rust/s6.sh "$ARIA2B_TEST_BIN"
 ```
 
-### 真实 BT 下载对照
+`s6.sh` 自行创建隔离的 v2/v3 容器，注入故障后故意杀死测试服务再回滚，不得用作连续运行样本。长期验证可在独立测试容器内执行 `sh sample.sh 86400 60`，保存 CSV 和带时间的 aria2b 调试日志，确认启动时钟及 PID 不变。
 
-以下测试使用下游镜像内的两个 aria2c、测试生成的种子和本地 tracker。Node.js 只用于驱动测试。运行约两分钟，期望两个目标 peer 被封禁、正常下载继续且 DROP 计数增长。所有通信均在临时容器内完成。
+## CI 与发布边界
 
-```sh
-docker run --rm --network none --cap-add NET_ADMIN --entrypoint node \
-    -v "$PWD/dist/aria2b-linux-amd64:/usr/local/bin/aria2b:ro" \
-    -v "$PWD/test/rust/bit-torrent.js:/verify.cjs:ro" \
-    superng6/aria2:a2b-latest /verify.cjs
-```
-
-### 资源对照
-
-在 Linux 上用同一份模拟数据分别回放空闲和 1000 个活跃 peer。此命令只运行临时的模拟防火墙，普通用户即可执行。最后一个参数为持续秒数。
-
-```sh
-ARIA2B_TEST_BIN=dist/aria2b-linux-amd64 node test/rust/bench.js 1800
-```
-
-[验收记录](rust-validation.md) 说明覆盖场景、资源测量方法和平台限制。[Rust 工作流](../.github/workflows/rust.yml) 只上传 CI 构建产物，不推送标签或创建 Release。
+[CI](../.github/workflows/ci.yml) 检查 Rust、Shell 和 Python，构建三个架构并上传独立产物。手动选择 extended 可在隔离容器中执行真实测试，需要 runner 内核支持 ipset 与 xt_set。[发布工作流](../.github/workflows/release.yml) 仅响应未来的 v3 标签，复用完整检查并校验标签、Cargo 版本、CHANGELOG、三套文件和摘要。只创建非 latest 草稿，需人工审核后才可公开。当前交付没有执行远程工作流、合并、打标签或发布。
