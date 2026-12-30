@@ -355,6 +355,31 @@ class Program(unittest.TestCase):
         self.assertEqual(server.requests[0]['params'][0], 'token:' + SECRET)
         self.assertIn('rpc-secret', self.log())
 
+    def test_idle_connection_reuse_and_server_close(self):
+        # 每轮只有一条请求，第二个响应明确要求关闭该连接。
+        clients = []
+
+        def handle(req, msg):
+            clients.append(req.client_address)
+            if len(clients) != 2:
+                return []
+            payload = json.dumps(dict(jsonrpc='2.0', id=msg['id'], result=[])).encode()
+            req.send_response(200)
+            req.send_header('Connection', 'close')
+            req.send_header('Content-Length', str(len(payload)))
+            req.end_headers()
+            req.wfile.write(payload)
+            return None
+
+        self.endpoint(handle)
+        self.start()
+        self.ready(lambda: self.log().count('扫描耗时=') >= 4)
+        self.stop()
+        self.assertEqual(clients[0], clients[1])
+        self.assertNotEqual(clients[1], clients[2])
+        self.assertEqual(clients[2], clients[3])
+        self.assertNotIn('扫描失败', self.log())
+
     def test_batch_dedup_partial_failure_and_retry(self):
         self.mode('fail')
         def handle(req, msg):
@@ -367,7 +392,10 @@ class Program(unittest.TestCase):
         self.start()
         self.ready(lambda: len(server.requests) >= 6)
         self.stop()
-        self.assertEqual(len(server.clients), 1)
+        # tellActive 和紧随其后的 multicall 可能各建连接。三个完整轮次中
+        # 至少两轮必须共用连接，避免把池内连接数固定为 1。
+        rounds = len(server.requests) // 2
+        self.assertLess(len(server.clients), rounds)
         self.assertEqual(server.requests[0]['params'], ['token:' + SECRET, ['gid']])
         self.assertEqual(server.requests[1]['params'], [[call for gid in ('a', 'b') for call in (
             dict(methodName='aria2.tellStatus', params=['token:' + SECRET, gid,
