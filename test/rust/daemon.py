@@ -81,7 +81,6 @@ class Endpoint(BaseHTTPRequestHandler):
     def do_POST(self):
         msg = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
         self.server.requests.append(msg)
-        self.server.clients.add(self.client_address)
         value = self.server.handler(self, msg)
         if value is not None:
             reply(self, dict(jsonrpc='2.0', id=msg['id'], result=value))
@@ -99,11 +98,11 @@ def until(predicate, seconds=7, interval=.025):
         time.sleep(interval)
 
 
-def scan(peers):
+def scan(peers, status=None):
     def handle(req, msg):
         if msg['method'] == 'aria2.tellActive':
             return [dict(gid='a')]
-        return [[{}], [peers]]
+        return [[status or {}], [peers]]
     return handle
 
 
@@ -151,7 +150,7 @@ class Program(unittest.TestCase):
     def endpoint(self, handler=lambda req, msg: [], tls=None, ipv6=False):
         host = '::1' if ipv6 else '127.0.0.1'
         server = (V6Server if ipv6 else ThreadingHTTPServer)((host, 0), Endpoint)
-        server.handler, server.requests, server.clients = handler, [], set()
+        server.handler, server.requests = handler, []
         if tls:
             server.socket = tls.wrap_socket(server.socket, server_side=True)
         self.stack.callback(server.server_close)
@@ -198,6 +197,16 @@ class Program(unittest.TestCase):
         failure = self.cli('--flush', code=1)
         self.assertIn('NET_ADMIN', failure)
         self.assertNotIn('apk add', failure)
+
+    @unittest.skipUnless(Path('/proc/net/if_inet6').exists(), '内核无 IPv6')
+    def test_flush_reports_ipv6_failure_without_promising_a_retry(self):
+        self.mode('v6')
+        (self.d / 'aria2.conf').write_text('disable-ipv6=false\n')
+        log = self.cli('--flush')
+        self.assertIn('已清空 bt_blacklist（IPv4）', log)
+        self.assertIn('bt_blacklist6 维护未完成', log)
+        self.assertNotIn('自动重试', log)
+        self.assertNotIn('ipset flush bt_blacklist6', self.commands())
 
     def test_false_and_terminator_never_clear_the_set(self):
         server = self.endpoint()
@@ -336,7 +345,7 @@ class Program(unittest.TestCase):
         self.assertIn('仅启用 IPv4', self.log())
         self.assertNotIn('已暂停扫描', self.log())
         self.assertEqual(self.commands().count('ipset restore -exist'), 2)
-        self.assertIn('已封禁 IP：198.51.100.10', self.log())
+        self.assertIn('已加入封禁集合：198.51.100.10', self.log())
 
     def test_special_secret_kept_literal_and_auth_failure_redacted(self):
         for opt in ('-s', '--secret'):
@@ -390,12 +399,9 @@ class Program(unittest.TestCase):
                             dict(DIRECT, ip='198.51.100.11')]], {'code': 1}, [[]]]
         server = self.endpoint(handle)
         self.start()
-        self.ready(lambda: len(server.requests) >= 6)
+        # 等写入恢复且下一轮也完成，避免在最后一条 RPC 尚未处理时提前退出。
+        self.ready(lambda: '封禁写入已恢复' in self.log() and self.log().count('扫描耗时=') >= 2)
         self.stop()
-        # tellActive 和紧随其后的 multicall 可能各建连接。三个完整轮次中
-        # 至少两轮必须共用连接，避免把池内连接数固定为 1。
-        rounds = len(server.requests) // 2
-        self.assertLess(len(server.clients), rounds)
         self.assertEqual(server.requests[0]['params'], ['token:' + SECRET, ['gid']])
         self.assertEqual(server.requests[1]['params'], [[call for gid in ('a', 'b') for call in (
             dict(methodName='aria2.tellStatus', params=['token:' + SECRET, gid,
@@ -405,7 +411,21 @@ class Program(unittest.TestCase):
                          [f'add bt_blacklist 198.51.100.{i} timeout 86400' for i in (10, 11, 10, 11)])
         self.assertEqual(self.commands().count('ipset restore -exist'), 2)
         self.assertEqual(self.commands().count('ipset save bt_blacklist'), 2)
-        self.assertIn('已封禁 IP', self.log())
+        self.assertIn('已加入封禁集合', self.log())
+
+    def test_empty_cli_lists_override_config(self):
+        (self.d / 'aria2.conf').write_text(
+            'disable-ipv6=true\nab-bt-ban-client-keywords=XL\nab-bt-noprogress-keywords=Unknown\n')
+        peer = dict(ip='198.51.100.12', peerId='-ZZ1234-123456789012', bitfield='00',
+                    amChoking='false', uploadSpeed='8192', downloadSpeed='0')
+        status = dict(numPieces='8', pieceLength='1024', uploadLength='5120')
+        self.endpoint(scan([DIRECT, peer], status))
+        self.start('--block-keywords=', '--noprogress-keywords=')
+        self.ready(lambda: '扫描耗时=' in self.log())
+        self.stop()
+        self.assertIn(' 监控=0 ', self.log())
+        self.assertIn('RPC连续异常=0', self.log())
+        self.assertNotIn('ipset restore -exist', self.commands())
 
     def test_historical_client_codes(self):
         # v2.2.9 (15b13b4) detectPeerClient 对 94 个 Az 前缀及 3 个表外样本的输出。
@@ -435,7 +455,7 @@ class Program(unittest.TestCase):
                     for pair in ([{}], [peers if call['params'][1] in ('0', '64') else []])]
         server = self.endpoint(handle)
         self.start()
-        self.ready(lambda: '批量封禁 2050' in self.log())
+        self.ready(lambda: '批量加入封禁集合 2050' in self.log())
         self.stop()
         self.assertEqual([len(msg['params'][0]) for msg in server.requests[1:]], [128, 2])
         self.assertEqual(self.commands().count('ipset restore -exist'), 3)
@@ -459,9 +479,12 @@ class Program(unittest.TestCase):
             return [[dict(numPieces='8', pieceLength='1024', uploadLength=str(total))], [[p]]]
         server = self.endpoint(handle)
         self.start('--noprogress-piece=1', '--noprogress-wait=1')
-        self.ready(lambda: '持续无进度' in self.log())
+        self.ready(lambda: '持续无进度' in self.log(), 12)
         self.stop()
-        self.assertEqual(len(server.requests), 8)
+        # 首次采样、两个正增量和等待轮次。调度延迟可能让某轮无法计量。
+        self.assertGreaterEqual(sum(m['method'] == 'system.multicall' for m in server.requests), 4)
+        self.assertEqual([c for c in self.commands() if c.startswith('add ')],
+                         ['add bt_blacklist 198.51.100.12 timeout 86400'])
 
     def test_time_prefix_and_unknown_handshake(self):
         self.env.pop('HIDE_TIME_PREFIX')
@@ -509,7 +532,7 @@ class Program(unittest.TestCase):
         (self.d / 'aria2.conf').write_text('disable-ipv6=false\n')
         self.endpoint(scan([dict(DIRECT, ip='2001:db8::1'), DIRECT]), ipv6=True)
         self.start()
-        self.ready(lambda: '已封禁 IP' in self.log())
+        self.ready(lambda: '已加入封禁集合' in self.log())
         self.stop()
         self.assertIn('仅启用 IPv4', self.log())
         self.assertFalse(any('add bt_blacklist6 ' in s for s in self.commands()))

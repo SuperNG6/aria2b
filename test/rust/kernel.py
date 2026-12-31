@@ -63,8 +63,8 @@ def stress(args, server, child, log):
     until(lambda: '封禁=0 ' in log.read_text().splitlines()[-1], 10)
     output = log.read_text()
     print(json.dumps(dict(peak_entries=peak, empty=members(V4), pid=child.pid,
-                          batches=output.count('批量封禁 10000'), rounds=target)))
-    assert output.count('批量封禁 10000') == target, output[-1000:]
+                          batches=output.count('批量加入封禁集合 10000'), rounds=target)))
+    assert output.count('批量加入封禁集合 10000') == target, output[-1000:]
     assert '已暂停扫描' not in output and '扫描失败' not in output
 
 
@@ -98,7 +98,7 @@ def repair(server, child, log, directory):
         print(json.dumps(dict(mode=mode, pid=child.pid, elapsed=round(time.monotonic() - start, 2),
                               repaired_s=round(time.monotonic() - before, 2))), flush=True)
     assert 'IPv6 封禁已恢复' in log.read_text()
-    assert log.read_text().count('已封禁 IP：' + IP4) == 4
+    assert log.read_text().count('已加入封禁集合：' + IP4) == 4
 
 
 def main(args, scope, directory):
@@ -107,7 +107,7 @@ def main(args, scope, directory):
     if run('ipset', 'list', '-n').strip():
         raise SystemExit('测试需要空白网络命名空间')
     server = ThreadingHTTPServer(('127.0.0.1', 0), Endpoint)
-    server.requests, server.clients, server.frames = [], set(), 0
+    server.requests, server.frames = [], 0
 
     def handler(req, msg):
         if msg['method'] == 'aria2.tellActive':

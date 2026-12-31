@@ -26,11 +26,14 @@ aria2b --version
 aria2b -c /config/aria2.conf
 ```
 
-沿用 docker-aria2 的环境密钥与端口时，可用下列启动方式。不要开启 shell 的 `set -x`。环境变量会对有权限读取进程环境的用户可见，优先使用权限受控的配置文件。
+docker-aria2 初始化时会把端口写入配置文件。下面的入口从同一文件读取端口和 HTTPS 设置，仅在 `SECRET` 非空时覆盖文件密钥。不要开启 shell 的 `set -x`，优先使用权限受控的配置文件。
 
 ```sh
-export ARIA2B_RPC_SECRET="$SECRET"
-exec aria2b -c /config/aria2.conf -u "http://127.0.0.1:${PORT:-6800}/jsonrpc"
+if [ -n "${SECRET:-}" ]; then
+    export ARIA2B_RPC_SECRET="$SECRET"
+fi
+unset SECRET
+exec aria2b -c /config/aria2.conf
 ```
 
 日志中「aria2b 已启动」表示已完成防火墙准备。先排查后续 RPC 错误，再确认 `ipset list bt_blacklist` 和 `iptables -S INPUT`。可临时设 `DEV=1` 查看扫描耗时、监控会话数、封禁缓存数和连续 RPC 异常数。正常运行无需打开。设 `HIDE_TIME_PREFIX=1` 隐藏事件时间。
@@ -69,6 +72,8 @@ ab-bt-ban-timeout=86400
 | `--flush` | — | 清空可用的受管集合，确认 DROP 规则后退出 |
 | `-h, --help`、`-v, --version` | — | 查看帮助、版本 |
 
+**关闭某种判定**可传 `--block-keywords=` 关闭直接封禁，或传 `--noprogress-keywords=` 关闭无进度监控。两项独立生效，不清除已有封禁。配置文件中也可将对应键留空。若要沿用默认值或文件设置，请省略该选项。
+
 长选项支持 `--key=value`。单独的 `--` 结束选项解析。只有 `--flush` 或显式肯定值才会清空集合，`--flush=false` 和 `--flush 0` 继续正常启动。密钥参数会消费下一个值，即使是 `--flush`。传空密钥使用 `--secret=`。若必须使用 CLI，注意参数会显示在进程列表。配置和证书只读取普通文件，每份最大 4 MiB，RPC 密钥最多 4096 字节。TLS 材料使用 PEM 路径或内容的一次 Base64 编码。HTTPS 默认校验，未提供自定义 CA 时仅 localhost、127/8 和 ::1 默认兼容自签名。非本机请使用可信 HTTPS。
 
 ## 封禁判定
@@ -90,8 +95,10 @@ ab-bt-ban-timeout=86400
 
 ## 恢复与维护
 
-- RPC、配置和防火墙故障会自动重试，退避上限 60 秒。大约每分钟核对受管集合和规则，独立重试 IPv6。只操作 `bt_blacklist`、`bt_blacklist6` 及对应 INPUT DROP 规则。集合缺失会补建，外部清空后按实际内核内容同步，仍命中的活跃 Peer 会重新封禁。
-- SIGTERM、SIGINT、SIGHUP 触发退出。进程意外退出由管理器拉起。不要同时运行两个实例管理同一组规则。手动解封可执行 `ipset del bt_blacklist 198.51.100.8`。清空全部受管封禁前先停服务，执行 `aria2b -c /config/aria2.conf --flush`。升级和回滚不需要清空。
+- RPC、配置和防火墙故障会自动重试，退避上限 60 秒。持续故障限制重复提醒，恢复后再次失败会立即提示。大约每分钟核对受管集合和规则，独立重试 IPv6。只操作 `bt_blacklist`、`bt_blacklist6` 及对应 INPUT DROP 规则。集合缺失会补建，外部清空后按实际内核内容同步，仍命中的活跃 Peer 会重新封禁。
+- 日志「已加入封禁集合」表示 ipset 写入成功。若传输仍在继续，请在 aria2c 所在网络命名空间核对 [INPUT 规则顺序和 DROP 计数](docs/rust.md#封禁排查)。
+- 同名集合必须按单个 IP 存储。发现会合并多个地址的 `netmask` 或 `bitmask` 时，程序拒绝接管该集合，`--flush` 也会保留它。
+- SIGTERM、SIGINT、SIGHUP 触发退出。进程意外退出由管理器拉起。不要同时运行两个实例管理同一组规则。手动解封可执行 `ipset del bt_blacklist 198.51.100.8`。清空全部受管封禁前先停服务，执行 `aria2b -c /config/aria2.conf --flush`。命令列出已清空的集合，IPv6 单独失败会提示并退出，不会后台重试。升级和回滚不需要清空。
 - docker-aria2 试运行设置 `CRA2B=false`。全量取消定时重启的建议和限制见[验收结论](docs/rust-validation.md)。
 
 ## 许可

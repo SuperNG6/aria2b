@@ -36,12 +36,19 @@ trap 'kill "$server" 2>/dev/null || true' EXIT
 "$@" -h >/dev/null
 ipset create unrelated hash:ip
 ipset add unrelated 198.51.100.122
+# 同名 hash:ip 若带网段掩码，连 --flush 也不能接管。
+ipset create bt_blacklist hash:ip netmask 24 timeout 600
+ipset add bt_blacklist 203.0.113.8
+if "$@" --flush >masked.log 2>&1; then exit 1; fi
+grep -q '扩大封禁范围' masked.log
+ipset test bt_blacklist 203.0.113.8
+ipset rename bt_blacklist protected
 "$@" --timeout=90 --flush
 "$@" --timeout=90 --scan-interval=1000 >daemon.log 2>&1 &
 pid=$!
 trap 'kill "$pid" "$server" 2>/dev/null || true' EXIT
 for _ in $(seq 1 100); do
-    grep -q '已封禁 IP：2001:db8::8' daemon.log && break
+    grep -q '已加入封禁集合：2001:db8::8' daemon.log && break
     sleep 0.1
 done
 cat daemon.log

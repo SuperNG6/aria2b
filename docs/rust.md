@@ -65,7 +65,7 @@ docker buildx build --platform linux/amd64 --build-context artifacts=./dist \
   -f docker/Dockerfile.aria2 --load -t local/aria2b:s6v3 .
 ```
 
-[服务入口](../docker/aria2b.run) 保留 A2B、PORT、SECRET、A2B_DISABLE_LOG 和本地 HTTPS 选择，通过 ARIA2B_RPC_SECRET 传递密钥。启动时无需 curl 探测，RPC 未就绪由程序自动恢复。下游正式集成时直接从 a2b 变体的安装列表移除 nodejs，以免将旧运行时保留在基础镜像层。按 TARGETARCH、TARGETVARIANT 选择受信任的固定版本文件和摘要，未知架构构建失败。standard 变体保持不变。更新下游的构建版本戳、Compose 示例、启动说明和断言。保持旧 v2 镜像可用，待下游迁移完成再评估 GitHub latest。
+[服务入口](../docker/aria2b.run) 保留 A2B 和 A2B_DISABLE_LOG。下游 `30-config` 将 PORT 写入 `rpc-listen-port`，Rust 统一读取端口和 `rpc-secure`。与 aria2c 一致，只有非空 SECRET 才通过 ARIA2B_RPC_SECRET 覆盖配置文件。独立运行时，显式设置 `ARIA2B_RPC_SECRET=` 仍会传空密钥。启动时无需 curl 探测，RPC 未就绪由程序自动恢复。下游正式集成时直接从 a2b 变体的安装列表移除 nodejs，以免将旧运行时保留在基础镜像层。按 TARGETARCH、TARGETVARIANT 选择受信任的固定版本文件和摘要，未知架构构建失败。standard 变体保持不变。更新下游的构建版本戳、Compose 示例、启动说明和断言。保持旧 v2 镜像可用，待下游迁移完成再评估 GitHub latest。
 
 ### 验收与回滚
 
@@ -81,6 +81,20 @@ docker exec aria2 ipset list bt_blacklist -t
 2. 先在隔离容器验证规则丢失、集合清空和 aria2c 重启。生产环境不要为测试而删除规则。保留灰度期间的 RSS、FD、扫描耗时、误封、实际流量、恢复时间和异常日志，检查至少跨过两小时窗口。
 3. 遇到误封、流量中断、扫描停止或进程反复重启时，停掉候选服务，取消只读覆盖或恢复此前保存的镜像摘要和配置。恢复 v2.2.9 原脚本、Node.js 和原先的 CRA2B 值，重建容器。若原脚本使用 `-s` 而密钥以连字符开头，应改为 `--secret="$SECRET"` 或受控配置文件。
 4. 原位切换可以保留有效的内核封禁。**重建容器且使用独立网络命名空间时，旧命名空间销毁会丢失集合**。不要把测试中的原位回滚当成跨命名空间持久化保证。检查规则、首轮 RPC 和剩余期限。回滚不自动清空名单，确认误封后单独 `ipset del`。需修订同名集合类型或容量时先评估其他使用者，程序不会自行销毁。
+
+## 封禁排查
+
+在运行 aria2c 的容器或同一网络命名空间内检查。下例 IP 请换成日志中的地址。IPv6 使用 `bt_blacklist6` 和 `ip6tables`。若启动日志提示切换到了 legacy，使用对应的 `iptables-legacy` 或 `ip6tables-legacy`。
+
+```sh
+ipset test bt_blacklist 198.51.100.8
+ipset list bt_blacklist -t
+iptables -vnxL INPUT --line-numbers
+```
+
+1. 先确认 IP 在集合内、条目尚未过期，且实际流量经过该 INPUT 链。通过 RPC 连接远端 aria2c 不会让防火墙规则自动生效在远端。
+2. 若新连接被挡住而已有连接仍传输，检查受管 DROP 之前是否有匹配的 ACCEPT，例如 `ESTABLISHED,RELATED`。在有流量时对比两次计数。DROP 计数是整条规则的汇总。aria2b 只补缺失规则，不重排已有规则，请通过原防火墙管理工具确认优先级。
+3. 同名集合应为对应地址族的 `hash:ip`，支持 timeout 且不聚合地址。启动、每次校准和清空前都会检查集合头。检查失败时 IPv4 暂停扫描，IPv6 单独降级。请先停服务、确认集合用途并备份，迁移为单 IP 集合后再启动。避免在服务运行时替换同名集合。
 
 ## 普通 Linux 与 systemd
 
@@ -135,7 +149,7 @@ run_isolated python3 /tests/bit_torrent.py --rates 32 --stalled 20 --piece 26214
 sh test/rust/s6.sh "$ARIA2B_TEST_BIN"
 ```
 
-`s6.sh` 自行创建隔离的 v2/v3 容器，注入故障后故意杀死测试服务再回滚，不得用作连续运行样本。长期验证可在独立测试容器内执行 `sh sample.sh 86400 60`，保存 CSV 和带时间的 aria2b 调试日志，确认启动时钟及 PID 不变。
+`s6.sh` 先在隔离容器中验证新入口的空 SECRET 和文件端口，再使用原镜像入口创建 v2/v3 演练容器，注入故障后故意杀死测试服务再回滚，不得用作连续运行样本。长期验证可在独立测试容器内执行 `sh sample.sh 86400 60`，保存 CSV 和带时间的 aria2b 调试日志，确认启动时钟及 PID 不变。
 
 ## CI 与发布边界
 

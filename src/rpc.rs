@@ -516,7 +516,10 @@ mod tests {
                 b"HTTP/1.1 200 OK\r\nContent-Length: 67108865\r\n\r\n",
                 "上限",
             ),
-            (b"HTTP/1.1 200 OK\r\nContent-Length: 128\r\n\r\n{", "RPC"),
+            (
+                b"HTTP/1.1 200 OK\r\nContent-Length: 128\r\n\r\n{",
+                "连接可能已中断",
+            ),
             (
                 b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{\"result\":{}}",
                 "格式异常",

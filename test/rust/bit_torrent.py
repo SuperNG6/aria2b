@@ -212,6 +212,9 @@ def exercise(args, stack, root):
     gid = wait_task(6800, not args.downloading)
     for i, (ip, state) in enumerate(normal.items()):
         aria(ip, 6890 + i, 7001 + i, speed=state['limit_kib'])
+    # 所有下载端先并行启动，等各自的 RPC 任务可见后再开始取样。
+    for i in range(len(normal)):
+        wait_task(7001 + i, False)
     if args.first_upload:
         for _ in range(500):
             if any(p['ip'] in normal and int(p['uploadSpeed']) for p in rpc(6800, 'getPeers', gid)):

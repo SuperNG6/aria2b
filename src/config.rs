@@ -17,8 +17,8 @@ pub const HELP: &str = "\
   -c, --config <路径>          读取 aria2.conf
   -u, --url <RPC URL>          默认 http://127.0.0.1:6800/jsonrpc，别名 --rpc-url
   -s, --secret <密钥>          RPC 密钥（优先使用 ARIA2B_RPC_SECRET）
-  -b, --block-keywords <列表>  直接封禁的客户端代码，逗号分隔
-      --noprogress-keywords <列表>  监控无进度上传的客户端代码
+  -b, --block-keywords <列表>  直接封禁的客户端代码，逗号分隔，传空关闭
+      --noprogress-keywords <列表>  监控无进度上传的客户端代码，传空关闭
       --noprogress-piece <个数>     保守估算的上传分片阈值，默认 5
       --noprogress-wait <次数>      越过阈值后的观察次数，默认 10
       --scan-interval <毫秒>   默认 5000，范围 1000–60000
@@ -275,9 +275,13 @@ impl Config {
         if let Some(secret) = args.value("secret") {
             self.secret = secret.into();
         }
+        // 空名单是显式关闭，缺少参数值则继续沿用原配置。
+        for key in ["block-keywords", "noprogress-keywords"] {
+            if let Some(value) = args.value(key) {
+                self.apply(key, value);
+            }
+        }
         for key in [
-            "block-keywords",
-            "noprogress-keywords",
             "noprogress-piece",
             "noprogress-wait",
             "scan-interval",
@@ -412,6 +416,20 @@ mod tests {
         c.apply_cli(&args(&["--secret=-00123"]));
         assert_eq!(c.secret, "-00123");
         assert!(Config::load(&args(&["-c"])).is_err());
+    }
+
+    #[test]
+    fn empty_lists_disable_only_the_requested_rule() {
+        let mut c = Config::default();
+        c.read_conf("ab-bt-ban-client-keywords=XL\nab-bt-noprogress-keywords=Unknown");
+        c.apply_cli(&args(&["--block-keywords=", "--noprogress-keywords"]));
+        assert!(c.block.is_empty());
+        assert_eq!(c.monitor, ["Unknown"]);
+        c.apply_cli(&args(&["-b", "SD", "--noprogress-keywords="]));
+        assert_eq!(c.block, ["SD"]);
+        assert!(c.monitor.is_empty());
+        c.apply_cli(&args(&["-b", ""]));
+        assert!(c.block.is_empty());
     }
 
     #[test]

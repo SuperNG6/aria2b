@@ -83,7 +83,18 @@ pub struct Peer<'a> {
 
 pub struct Ban {
     pub ip: IpAddr,
-    pub label: String,
+    id: [u8; 20],
+    direct: bool,
+}
+
+impl Ban {
+    pub fn label(&self) -> String {
+        let mut label = peer_id::label(&self.id);
+        if !self.direct {
+            label.push_str("，持续无进度");
+        }
+        label
+    }
 }
 
 #[derive(Default)]
@@ -347,12 +358,7 @@ impl Policy {
             // 等写入成功后再由 confirmed 清理，避免短暂故障丢掉数分钟的证据。
             if scan.queue.bans.len() < MAX_PEER_STATE {
                 scan.queue.queued.insert(ip);
-                let label = if direct {
-                    client.label()
-                } else {
-                    format!("{}，持续无进度", client.label())
-                };
-                scan.queue.bans.push(Ban { ip, label });
+                scan.queue.bans.push(Ban { ip, id, direct });
             }
         }
     }

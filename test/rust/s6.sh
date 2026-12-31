@@ -5,6 +5,21 @@ binary=$1
 test -x "$binary"
 run_test() (
     set -eu
+    # 原位回滚演练沿用镜像旧入口，先单独检查本仓库的入口能读取配置里的密钥与端口。
+    docker run --rm -i --network none --cap-add NET_ADMIN --entrypoint sh \
+        -e A2B=true -e DEV=1 -e SECRET= -e A2B_DISABLE_LOG=false \
+        -v "$(realpath "$binary"):/usr/local/bin/aria2b:ro" -v "$PWD/docker/aria2b.run:/entry:ro" "$1" -es <<'ENTRY'
+test "$(ls /sys/class/net)" = lo
+printf '%s\n' enable-rpc=true rpc-secret=local-test-only rpc-listen-port=6832 disable-ipv6=true >/config/aria2.conf
+aria2c --conf-path=/config/aria2.conf >/dev/null 2>&1 &
+bash /entry >/tmp/entry.log 2>&1 &
+for _ in $(seq 1 30); do
+    if grep -q 'RPC连续异常=0' /tmp/entry.log; then exit 0; fi
+    sleep 1
+done
+echo '配置文件密钥与端口验证失败' >&2
+exit 1
+ENTRY
     c=$(docker run -d --network none --cap-add NET_ADMIN \
         -e CRA2B=false -e A2B=true -e DEV=1 -e RUT=false -e UT=false -e SECRET=local-test-only "$1")
     trap 'docker rm -fv "$c" >/dev/null' EXIT

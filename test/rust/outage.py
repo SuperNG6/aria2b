@@ -28,7 +28,7 @@ def exercise(case):
     case.endpoint(handler)
     started = time.monotonic()
     case.start()
-    case.ready(lambda: len(elapsed) >= 12 and '已封禁 IP' in case.log(), 450)
+    case.ready(lambda: len(elapsed) >= 12 and '已加入封禁集合' in case.log(), 450)
     case.stop()
     log = case.log()
     assert 'RPC 请求超时' in log and 'RPC 扫描已恢复' in log

@@ -5,15 +5,12 @@ set -eu
 if [[ ${A2B:-false} != true ]]; then
     exec s6-svc -d .
 fi
-scheme=http
-if grep -Eq '^[[:space:]]*rpc-secure[[:space:]]*=[[:space:]]*true([[:space:]]*(#.*)?)?$' /config/aria2.conf; then
-    scheme=https
-fi
-if [[ -v SECRET ]]; then
+# 30-config 已将 PORT 写入配置。与 aria2c 一致，只有非空 SECRET 才覆盖文件。
+if [[ -n ${SECRET:-} ]]; then
     export ARIA2B_RPC_SECRET="$SECRET"
-    unset SECRET
 fi
+unset SECRET
 if [[ ${A2B_DISABLE_LOG:-false} == true ]]; then
     exec >/dev/null 2>&1
 fi
-exec /usr/local/bin/aria2b -c /config/aria2.conf -u "$scheme://127.0.0.1:${PORT:-6800}/jsonrpc"
+exec /usr/local/bin/aria2b -c /config/aria2.conf

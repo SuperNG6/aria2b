@@ -31,7 +31,7 @@ def run_one(command, sequence, directory):
     (directory / 'aria2.conf').write_text('disable-ipv6=true\n')
     with contextlib.ExitStack() as scope:
         server = ThreadingHTTPServer(('127.0.0.1', 0), Endpoint)
-        server.requests, server.clients, server.pos = [], set(), 0
+        server.requests, server.pos = [], 0
         end = threading.Event()
 
         def handler(req, msg):

@@ -43,7 +43,6 @@ fn backoff(interval: Duration, failures: u32) -> Duration {
 struct Retry {
     failures: u32,
     last_log: Option<Instant>,
-    reported: bool,
 }
 
 impl Retry {
@@ -54,7 +53,6 @@ impl Retry {
             .is_none_or(|t| t.elapsed() >= Duration::from_secs(300))
         {
             self.last_log = Some(Instant::now());
-            self.reported = true;
             true
         } else {
             false
@@ -63,10 +61,8 @@ impl Retry {
 
     fn recovered(&mut self, what: &str) {
         if self.failures > 0 {
-            if std::mem::take(&mut self.reported) {
-                log::info(format_args!("{what}已恢复"));
-            }
-            self.failures = 0;
+            log::info(format_args!("{what}已恢复"));
+            *self = Self::default();
         }
     }
 
@@ -86,7 +82,11 @@ async fn serve(args: Args, mut stop: watch::Receiver<bool>) -> Result<(), Failur
     if args.flag("flush") {
         let config = Config::load(&args)?;
         firewall.reconcile(&config, true).await?;
-        log::info("已清空可用的受管 ipset 集合");
+        log::info(if firewall.ipv6() {
+            "已清空 bt_blacklist 和 bt_blacklist6"
+        } else {
+            "已清空 bt_blacklist（IPv4）"
+        });
         return Ok(());
     }
 
@@ -267,4 +267,15 @@ fn exponential_backoff_caps_at_a_minute() {
         backoff(Duration::from_secs(1), u32::MAX),
         Duration::from_secs(60)
     );
+}
+
+#[test]
+fn retry_throttles_only_until_recovery() {
+    let mut retry = Retry::default();
+    assert!(retry.failed());
+    assert!(!retry.failed());
+    retry.recovered("RPC 扫描");
+    assert_eq!(retry.failures, 0);
+    assert!(retry.failed());
+    assert_eq!(retry.failures, 1);
 }

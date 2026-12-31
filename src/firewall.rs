@@ -305,27 +305,41 @@ impl Family {
     }
 
     fn validate(self, raw: &str) -> Result<(), Failure> {
-        if let Some(header) = raw.lines().next() {
-            let mut fields = header.split_ascii_whitespace();
-            let family = if self.number == 6 { "inet6" } else { "inet" };
-            if fields.next() == Some("create")
-                && fields.next() == Some(self.set)
-                && fields.next() == Some("hash:ip")
-                && fields
-                    .clone()
-                    .skip_while(|&s| s != "family")
-                    .nth(1)
-                    .unwrap_or("inet")
-                    == family
-                && fields.any(|s| s == "timeout")
-            {
-                return Ok(());
+        let mut fields = raw
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .split_ascii_whitespace();
+        let (family, bits, mask) = if self.number == 6 {
+            ("inet6", "128", "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff")
+        } else {
+            ("inet", "32", "255.255.255.255")
+        };
+        let option = |key| fields.clone().skip_while(|s| *s != key).nth(1);
+        if !fields.clone().take(3).eq(["create", self.set, "hash:ip"])
+            || option("family").unwrap_or("inet") != family
+            || option("timeout").is_none()
+        {
+            return Err(Failure::new(
+                format!("{} 类型、地址族或 timeout 不兼容", self.set),
+                "检查同名集合，确认用途后手动迁移，程序不会销毁已有集合",
+            ));
+        }
+        // hash:ip 也可能按网段存储。只接受保持每一位的掩码。
+        while let Some(field) = fields.next() {
+            let expected = match field {
+                "netmask" => bits,
+                "bitmask" => mask,
+                _ => continue,
+            };
+            if fields.next() != Some(expected) {
+                return Err(Failure::new(
+                    format!("{} 的 {field} 不兼容，可能扩大封禁范围", self.set),
+                    "请手动迁移到按单个 IP 存储的集合，程序不会清空或销毁已有集合",
+                ));
             }
         }
-        Err(Failure::new(
-            format!("{} 类型、地址族或 timeout 不兼容", self.set),
-            "检查同名集合，确认用途后手动迁移，程序不会销毁已有集合",
-        ))
+        Ok(())
     }
 
     fn restore(self, raw: &str, cache: &mut Blocked) {
@@ -393,6 +407,10 @@ impl Firewall {
                     }
                     self.degraded = false;
                 }
+                Err(e) if flush => log::warn(format_args!(
+                    "bt_blacklist6 维护未完成：{}。处理：{}",
+                    e.reason, e.fix
+                )),
                 Err(e) => self.degrade(e),
             }
         } else {
@@ -468,15 +486,17 @@ impl Firewall {
                 count += 1;
                 if bans.len() <= 8 {
                     log::event(format_args!(
-                        "已封禁 IP：{}（客户端：{}，时长：{}s）",
-                        ban.ip, ban.label, config.timeout
+                        "已加入封禁集合：{}（客户端：{}，时长：{}s）",
+                        ban.ip,
+                        ban.label(),
+                        config.timeout
                     ));
                 }
             }
         }
         if bans.len() > 8 && count > 0 {
             log::event(format_args!(
-                "批量封禁 {count} 个 IPv{} 地址，时长 {}s",
+                "批量加入封禁集合 {count} 个 IPv{} 地址，时长 {}s",
                 family.number, config.timeout
             ));
         }
@@ -513,6 +533,45 @@ add bt_blacklist_suffix 198.51.100.4 timeout 5";
         assert_eq!(cache.len(), 2);
         assert!(cache.contains("198.51.100.2".parse().unwrap()));
         assert!(cache.contains("198.51.100.3".parse().unwrap()));
+    }
+
+    #[test]
+    fn reject_masks_that_merge_distinct_addresses() {
+        for (family, header, full, subnet) in [
+            (
+                V4,
+                "create bt_blacklist hash:ip",
+                "netmask 32",
+                "netmask 24",
+            ),
+            (
+                V4,
+                "create bt_blacklist hash:ip",
+                "bitmask 255.255.255.255",
+                "bitmask 255.255.255.0",
+            ),
+            (
+                V6,
+                "create bt_blacklist6 hash:ip family inet6",
+                "netmask 128",
+                "netmask 64",
+            ),
+            (
+                V6,
+                "create bt_blacklist6 hash:ip family inet6",
+                "bitmask ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+                "bitmask ffff:ffff:ffff:ffff::",
+            ),
+        ] {
+            family
+                .validate(&format!("{header} {full} timeout 60"))
+                .unwrap();
+            assert!(
+                family
+                    .validate(&format!("{header} timeout 60 {subnet}"))
+                    .is_err()
+            );
+        }
     }
 
     #[test]

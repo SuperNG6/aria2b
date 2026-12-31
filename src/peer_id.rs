@@ -3,19 +3,19 @@
 
 use percent_encoding::percent_decode_str;
 
-#[derive(Debug, PartialEq)]
-pub struct Client {
-    pub origin: String,
-    pub name: &'static str,
-    pub version: String,
+#[derive(Debug)]
+pub struct Client<'a> {
+    origin: &'a str,
+    name: &'static str,
+    version: Version,
 }
 
-impl Client {
-    fn new(origin: &str, name: &'static str, version: impl Into<String>) -> Self {
+impl<'a> Client<'a> {
+    fn new(origin: &'a str, name: &'static str, version: Version) -> Self {
         Self {
-            origin: origin.into(),
+            origin,
             name,
-            version: version.into(),
+            version,
         }
     }
 
@@ -28,17 +28,24 @@ impl Client {
             }
         })
     }
-
-    pub fn label(&self) -> String {
-        [&*self.origin, self.name, &self.version]
-            .into_iter()
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-            .join(" ")
-    }
 }
 
+// 匹配只借用 ID。需要逐条记录时才解析版本、分配日志字符串。
+pub fn label(id: &[u8; 20]) -> String {
+    let client = classify(id);
+    let version = client.version.format(id);
+    [client.origin, client.name, &version]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[derive(Debug)]
 enum Version {
+    Literal(&'static str),
+    Spirit,
+    Comet { lord: bool },
     Four,
     Three,
     TwoPairs,
@@ -51,13 +58,16 @@ enum Version {
 }
 
 impl Version {
-    fn format(&self, id: &[u8]) -> String {
-        let Some([a, b, c, d, ..]) = id.get(3..) else {
-            return String::new();
-        };
-        let [a, b, c, d] =
-            [a, b, c, d].map(|&x| if x.is_ascii_graphic() { x as char } else { '?' });
+    fn format(self, id: &[u8; 20]) -> String {
+        let [a, b, c, d] = [id[3], id[4], id[5], id[6]]
+            .map(|x| if x.is_ascii_graphic() { x as char } else { '?' });
         match self {
+            Self::Literal(value) => value.into(),
+            Self::Spirit => id[1].max(1).to_string(),
+            Self::Comet { lord } => {
+                let width = if lord && id[4] != 0 { 1 } else { 2 };
+                format!("{}.{:0width$}", id[4], id[5])
+            }
             Self::Four => format!("{a}.{b}.{c}.{d}"),
             Self::Three => format!("{a}.{b}.{c}"),
             Self::TwoPairs => format!("{a}{b}.{c}{d}"),
@@ -111,15 +121,11 @@ pub fn decode(encoded: &str) -> Option<[u8; 20]> {
     bytes.next().is_none().then_some(id)
 }
 
-#[cfg(test)]
-fn detect(encoded: &str) -> Client {
-    classify(&percent_decode_str(encoded).collect::<Vec<_>>())
-}
-
-pub fn classify(id: &[u8]) -> Client {
+pub fn classify(id: &[u8]) -> Client<'_> {
+    use Version::{Literal, Unspecified};
     // peerId 是二进制，直接按字节检查前缀，避免非 UTF-8 字节改变偏移。
     if id.ends_with(b"UDP0") || id.ends_with(b"HTTPBT") {
-        return spirit_or_comet(id).unwrap_or_else(|| Client::new("", "BitSpirit?", ""));
+        return spirit_or_comet(id).unwrap_or_else(|| Client::new("", "BitSpirit?", Unspecified));
     }
     let code = id
         .get(1..3)
@@ -127,8 +133,7 @@ pub fn classify(id: &[u8]) -> Client {
         .unwrap_or("");
     let az = id.starts_with(b"-")
         && (id.get(7) == Some(&b'-') || matches!(code, "FG" | "LH" | "NE" | "KT" | "SP"));
-    if az && let Some((name, style)) = az_client(code) {
-        let version = style.format(id);
+    if az && let Some((name, version)) = az_client(code) {
         if code == "ZT" && id.get(8..).is_some_and(|s| s.starts_with(b"bLAde")) {
             return Client::new("", "Unknown [Fake: ZipTorrent]", version);
         }
@@ -143,12 +148,12 @@ pub fn classify(id: &[u8]) -> Client {
         && !id[1..5].windows(2).any(|w| w[0] == b'-' && w[1] != b'-')
         && let Some((origin, name)) = shadow_client(id[0])
     {
-        return Client::new(origin, name, "");
+        return Client::new(origin, name, Unspecified);
     }
     if id.get(7) == Some(&b'-') && id[2] == b'-' && (id[4] == b'-' || id[5] == b'-') {
         match id[0] {
-            b'M' => return Client::new("M", "Mainline", ""),
-            b'Q' => return Client::new("Q", "Queen Bee", ""),
+            b'M' => return Client::new("M", "Mainline", Unspecified),
+            b'Q' => return Client::new("Q", "Queen Bee", Unspecified),
             _ => {}
         }
     }
@@ -157,7 +162,7 @@ pub fn classify(id: &[u8]) -> Client {
     }
     for &(offset, prefix, name, version) in SIMPLE {
         if id.get(offset..).is_some_and(|s| s.starts_with(prefix)) {
-            return Client::new(name, name, version);
+            return Client::new(name, name, Literal(version));
         }
     }
     match id.iter().take(20).position(|&b| b != 0) {
@@ -166,20 +171,22 @@ pub fn classify(id: &[u8]) -> Client {
                 && !id[..16].contains(&0)
                 && (0..4).all(|i| id[i + 16] == id[i] ^ id[15 - i]) =>
         {
-            Client::new("", "Shareaza", "")
+            Client::new("", "Shareaza", Unspecified)
         }
-        Some(9) if id[9..].starts_with(&[3, 3, 3]) => Client::new("I2PSnark", "I2PSnark", ""),
+        Some(9) if id[9..].starts_with(&[3, 3, 3]) => {
+            Client::new("I2PSnark", "I2PSnark", Unspecified)
+        }
         Some(12) if id[12..].starts_with(b"aa") => {
-            Client::new("Experimental", "Experimental", "3.2.1b2")
+            Client::new("Experimental", "Experimental", Literal("3.2.1b2"))
         }
-        Some(12) => Client::new("Mainline", "Mainline", ""),
-        _ => Client::new(if az { code } else { "" }, "unknown", ""),
+        Some(12) => Client::new("Mainline", "Mainline", Unspecified),
+        _ => Client::new(if az { code } else { "" }, "unknown", Unspecified),
     }
 }
 
-fn spirit_or_comet(id: &[u8]) -> Option<Client> {
+fn spirit_or_comet(id: &[u8]) -> Option<Client<'static>> {
     if id.get(2..4) == Some(b"BS") {
-        return Some(Client::new("BS", "BitSpirit", id[1].max(1).to_string()));
+        return Some(Client::new("BS", "BitSpirit", Version::Spirit));
     }
     let lord = id.get(6..10) == Some(b"LORD");
     let name = match (id.get(..4)?, lord) {
@@ -191,10 +198,7 @@ fn spirit_or_comet(id: &[u8]) -> Option<Client> {
         (b"xUTB", true) => "BitLord (Mod 2)",
         _ => return None,
     };
-    let major = id.get(4).copied().unwrap_or_default();
-    let minor = id.get(5).copied().unwrap_or_default();
-    let width = if lord && major != 0 { 1 } else { 2 };
-    Some(Client::new(name, name, format!("{major}.{minor:0width$}")))
+    Some(Client::new(name, name, Version::Comet { lord }))
 }
 
 fn az_client(code: &str) -> Option<(&'static str, Version)> {
@@ -376,11 +380,16 @@ mod tests {
     use super::*;
     use crate::config::Config;
 
+    fn decoded(s: &str) -> Vec<u8> {
+        percent_decode_str(s).collect()
+    }
+
     #[test]
     fn default_codes_and_safe_clients() {
         let c = Config::default();
         for code in &c.block {
-            let client = detect(&format!("%2D{code}0012%2Dabcdef012345"));
+            let id = decode(&format!("%2D{code}0012%2Dabcdef012345")).unwrap();
+            let client = classify(&id);
             assert_eq!(client.origin, *code);
             assert!(client.matches(&c.block));
             assert!(client.matches(&c.monitor));
@@ -397,17 +406,15 @@ mod tests {
             "-WS0000-",
             "exbc%00%01",
         ] {
-            let client = detect(id);
+            let bytes = decoded(id);
+            let client = classify(&bytes);
             assert!(!client.matches(&c.block), "{client:?}");
         }
         assert_eq!(
-            detect("-XL0012-123456789012"),
-            Client::new("XL", "迅雷在线 (Xunlei)", "0.0.1.2")
+            label(b"-XL0012-123456789012"),
+            "XL 迅雷在线 (Xunlei) 0.0.1.2"
         );
-        assert_eq!(
-            detect("-XF0000-123456789012"),
-            Client::new("XF", "Xfplay", "")
-        );
+        assert_eq!(label(b"-XF0000-123456789012"), "XF Xfplay");
     }
 
     #[test]
@@ -422,13 +429,13 @@ mod tests {
             "-BN0001-",
             &"%00".repeat(20),
         ] {
-            assert!(detect(id).matches(&rule), "{id}");
+            assert!(classify(&decoded(id)).matches(&rule), "{id}");
         }
-        let client = detect("-QN1234-");
+        let client = classify(b"-QN1234-");
         assert!(client.matches(&["QN".into()]));
         assert!(!client.matches(&["qn".into()]));
-        assert!(!Client::new("unknown", "known", "").matches(&rule));
-        assert!(detect("-WS").matches(&["TT".into()]));
+        assert!(!Client::new("unknown", "known", Version::Unspecified).matches(&rule));
+        assert!(classify(b"-WS").matches(&["TT".into()]));
     }
 
     #[test]
@@ -446,14 +453,25 @@ mod tests {
             ("1234567890BG", "BTGetit", "BTGetit"),
             ("-MG21", "MediaGet", "MediaGet"),
         ] {
-            let client = detect(id);
-            assert_eq!(
-                (client.origin.as_str(), client.name),
-                (origin, name),
-                "{id}"
-            );
+            let bytes = decoded(id);
+            let client = classify(&bytes);
+            assert_eq!((client.origin, client.name), (origin, name), "{id}");
         }
-        assert_eq!(detect(&("%00".repeat(9) + "%03%03%03")).name, "I2PSnark");
+        assert_eq!(
+            classify(&decoded(&("%00".repeat(9) + "%03%03%03"))).name,
+            "I2PSnark"
+        );
+    }
+
+    #[test]
+    fn log_versions_preserve_legacy_formats() {
+        assert_eq!(label(b"exbc\x01\x02LORD0123456789"), "BitLord BitLord 1.2");
+        assert_eq!(
+            label(b"exbc\x01\x0201234567890123"),
+            "BitComet BitComet 1.02"
+        );
+        assert_eq!(label(b"\x00\x03BS1234567890123456"), "BS BitSpirit 3");
+        assert_eq!(label(b"-aria2-1234567890123"), "Aria Aria 2");
     }
 
     #[test]
@@ -467,7 +485,7 @@ mod tests {
             "abc%ffUDP0",
         ] {
             for i in 0..=id.len() {
-                detect(&id[..i]);
+                classify(&decoded(&id[..i]));
             }
         }
     }
