@@ -1,6 +1,6 @@
 # 构建、部署与回滚
 
-适用于 v3.0.0 候选源码。此分支不向 docker-aria2 仓库写入变更。下载名由架构决定，旧 `releases/latest/download/aria2b` 是 v2 脚本入口，不可直接替换成某个架构的 ELF。
+适用于 [v3.0.0](https://github.com/SuperNG6/aria2b/releases/tag/v3.0.0)。此分支不向 docker-aria2 仓库写入变更。下载名由架构决定，旧 `releases/latest/download/aria2b` 是 v2 脚本入口，不可直接替换成某个架构的 ELF。
 
 ## 构建
 
@@ -153,4 +153,4 @@ sh test/rust/s6.sh "$ARIA2B_TEST_BIN"
 
 ## CI 与发布边界
 
-[CI](../.github/workflows/ci.yml) 检查 Rust、Shell 和 Python，构建三个架构并上传独立产物。手动选择 extended 可在隔离容器中执行真实测试，需要 runner 内核支持 ipset 与 xt_set。[发布工作流](../.github/workflows/release.yml) 仅响应未来的 v3 标签，复用完整检查并校验标签、Cargo 版本、CHANGELOG、三套文件和摘要。只创建非 latest 草稿，需人工审核后才可公开。推送到 rust 分支只会触发 CI。本次交付没有合并 master、打标签或发布。
+[CI](../.github/workflows/ci.yml) 检查 Rust、Shell 和 Python，构建三个架构并上传独立产物。手动选择 extended 可在隔离容器中执行真实测试，需要 runner 内核支持 ipset 与 xt_set。[发布工作流](../.github/workflows/release.yml) 仅响应 v3 标签，复用完整检查并校验标签、Cargo 版本、CHANGELOG、三套文件和摘要。只创建非 latest 草稿，需人工审核后才可公开。推送到 rust 分支只会触发 CI。发布 v3 时保留 v2 的 latest 下载入口。

@@ -477,36 +477,70 @@ mod tests {
         assert!(limited::<&RawValue, 3>(&raw).is_err());
     }
 
-    // 用真实 TCP 对端覆盖只有响应头、慢速 body、断流以及重定向路径。
-    async fn with_reply(response: &'static [u8], hanging: bool) -> String {
+    enum ReplyEnd {
+        Close,
+        Reset,
+        Hang,
+    }
+
+    async fn with_reply(response: &'static [u8], end: ReplyEnd) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let config = Config {
             url: format!("http://{addr}/jsonrpc"),
             ..Config::default()
         };
-        let mut rpc = Rpc::with_timeout(&config, Duration::from_millis(250)).unwrap();
-        tokio::spawn(async move {
+        let mut rpc = match end {
+            ReplyEnd::Hang => Rpc::with_timeout(&config, Duration::from_millis(250)),
+            _ => Rpc::new(&config),
+        }
+        .unwrap();
+        let respond = async {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut request = [0; 4096];
             let _ = stream.read(&mut request).await.unwrap();
             stream.write_all(response).await.unwrap();
-            if hanging {
-                tokio::time::sleep(Duration::from_secs(5)).await;
+            match end {
+                ReplyEnd::Close => {}
+                ReplyEnd::Reset => stream.set_zero_linger().unwrap(),
+                ReplyEnd::Hang => tokio::time::sleep(Duration::from_secs(5)).await,
             }
-        });
-        rpc.active(&config).await.unwrap_err()
+        };
+        // 在同一测试任务中执行，避免模拟服务端的错误被当成正常断流。
+        let request = rpc.active(&config);
+        tokio::pin!(request);
+        tokio::select! {
+            result = &mut request => result,
+            () = respond => request.await,
+        }
+        .unwrap_err()
     }
 
     #[tokio::test]
     async fn deadline_covers_headers_and_body() {
         for bytes in [&b""[..], b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{"] {
-            assert!(with_reply(bytes, true).await.contains("超时"));
+            assert!(with_reply(bytes, ReplyEnd::Hang).await.contains("超时"));
         }
     }
 
     #[tokio::test]
-    async fn reject_redirect_oversize_invalid_or_reset() {
+    async fn truncated_body_reports_interruption_or_reset() {
+        let reply = b"HTTP/1.1 200 OK\r\nContent-Length: 128\r\n\r\n{";
+        for end in [ReplyEnd::Close, ReplyEnd::Reset] {
+            // 截断响应时，客户端可能先观察到正文提前结束或 TCP 重置。
+            let error = with_reply(reply, end).await;
+            assert!(
+                matches!(
+                    error.as_str(),
+                    "RPC 请求失败，连接可能已中断" | "RPC 连接被重置"
+                ),
+                "断流返回意外错误：{error}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn reject_redirect_oversize_or_invalid_response() {
         for (reply, reason) in [
             (
                 &b"HTTP/1.1 302 Found\r\nLocation: /elsewhere\r\n\r\n"[..],
@@ -515,10 +549,6 @@ mod tests {
             (
                 b"HTTP/1.1 200 OK\r\nContent-Length: 67108865\r\n\r\n",
                 "上限",
-            ),
-            (
-                b"HTTP/1.1 200 OK\r\nContent-Length: 128\r\n\r\n{",
-                "连接可能已中断",
             ),
             (
                 b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{\"result\":{}}",
@@ -530,7 +560,7 @@ mod tests {
                 "500",
             ),
         ] {
-            let e = with_reply(reply, false).await;
+            let e = with_reply(reply, ReplyEnd::Close).await;
             assert!(e.contains(reason), "{e} 缺少 {reason}");
         }
     }

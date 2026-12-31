@@ -1,6 +1,8 @@
 # aria2b v3.0.0
 
-**Rust 重构版，当前为 `rust` 分支候选构建，尚未发布。** aria2b 通过 aria2 的 JSON-RPC 查看 BT Peer，将命中规则的 IP 写入带过期时间的 ipset，由 iptables 在 INPUT 链丢弃流量。适用于 Linux、NAS 和 docker-aria2。
+**[下载 v3.0.0](https://github.com/SuperNG6/aria2b/releases/tag/v3.0.0) · Rust 重构版**
+
+aria2b 通过 aria2 的 JSON-RPC 查看 BT Peer，将命中规则的 IP 写入带过期时间的 ipset，由 iptables 在 INPUT 链丢弃流量。适用于 Linux、NAS 和 docker-aria2。
 
 每个架构安装一个静态二进制。程序在前台运行，由 s6 或 systemd 管理。运行、编译和 v3 常规测试不需要 Node.js。v2 用户可查看 [v2.2.9 历史说明](https://github.com/SuperNG6/aria2b/blob/15b13b4/README.md) 和 [升级与回滚](docs/rust.md)。
 
@@ -16,7 +18,7 @@
 | linux/arm64 | `aria2b-linux-arm64` |
 | linux/arm/v7，硬浮点 | `aria2b-linux-armv7` |
 
-先取匹配架构的构建产物和可信的同名 `.sha256`。当前使用 CI 产物或[自行构建](docs/rust.md#构建)。以下以 amd64 为例，停止旧服务后运行。
+用 `uname -m` 确认架构，从 [v3.0.0 发布页](https://github.com/SuperNG6/aria2b/releases/tag/v3.0.0) 下载对应文件和同名 `.sha256`，也可[自行构建](docs/rust.md#构建)。旧版 `latest/download/aria2b` 仍提供 v2 脚本。以下以 amd64 为例，停止旧服务后运行。
 
 ```sh
 cd dist

@@ -2,7 +2,15 @@
 
 ## v3.0.0
 
-当前为本地候选版本。正式发布、替换 latest 和下游切换尚未执行。
+**v3 改为按 CPU 架构下载的 Linux 静态程序。** 请用 `uname -m` 确认架构，下载对应文件和同名 `.sha256`。校验后再停旧服务、备份并替换程序，执行 `chmod +x` 恢复执行权限。升级无需清空封禁集合。
+
+| 系统架构 | 下载文件 |
+|---|---|
+| x86_64 | `aria2b-linux-amd64` |
+| aarch64 | `aria2b-linux-arm64` |
+| armv7l（硬浮点） | `aria2b-linux-armv7` |
+
+docker-aria2 用户可按[试装和回滚指南](https://github.com/SuperNG6/aria2b/blob/v3.0.0/docs/rust.md#docker-aria2-试装)验证。旧版 `latest/download/aria2b` 保留给 v2 用户，已有容器不会自动切换到 v3。ARM 在 QEMU 中验证，尚未覆盖真实 NAS 和 24 小时连续运行，详见[验收记录](https://github.com/SuperNG6/aria2b/blob/v3.0.0/docs/rust-validation.md)。
 
 ### 架构与运行
 
@@ -10,6 +18,7 @@
 - 保留前台运行、中文日志、SIGTERM、SIGINT 与 SIGHUP 停止。环境错误自动重试，核心任务异常退出交由 s6 或 systemd 重启。移除永久暂停和对两小时保活任务的依赖。
 - RPC 长连接按任务分批，单个请求限制 30 秒、64 MiB，整轮 45 秒。完整失败退避，按任务区分缺失结果和确认离线。部分失败时仍清除已确认离线的会话，全部任务查询失败时退避。命令管道并行读写，超时终止进程组并回收。
 - 客户端匹配直接借用 peerId 数据，只有逐条输出时才生成版本和日志标签。故障恢复后重置日志限频，下一次失败立即提示。
+- 断流测试覆盖响应未收完时的正常关闭和 TCP 重置，超时仍单独验证。此次测试调整不改变程序运行行为。
 
 ### 封禁修复
 

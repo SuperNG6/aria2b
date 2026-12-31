@@ -4,6 +4,8 @@
 
 `rust` 分支以 aria2b v3.0.0 为目标。先看 [PRD](docs/rust-prd.md)、[CHANGELOG](CHANGELOG.md) 和 [验收记录](docs/rust-validation.md)。优先顺序为正确性、长期稳定性、安全性、低资源、简洁、兼容。面向用户的日志和文档用中文，定位代码用函数或常量名。
 
+开发和评审优先考虑 docker-aria2 普通用户的实际操作，例如首次启动、修改端口或密钥、下载中重启 aria2c。判断恢复时看下载进度和后续扫描是否正常，避免只看进程存活或连接条数。
+
 v2.2.9 在 `15b13b4`，可用 `git show 15b13b4:app.js`、`git show 15b13b4:AGENTS.md` 和 `git archive 15b13b4` 查阅。旧版 Node.js 行为只作对照，修复错误时同步写回归用例、文档和版本记录。保留 MIT 与 peerId 识别代码的版权声明。
 
 ## 运行路径
