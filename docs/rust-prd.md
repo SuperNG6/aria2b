@@ -1,6 +1,6 @@
 # aria2b v3.0.0 产品需求与验收标准
 
-2026-12-29 确定 · 开发分支 `rust` · 历史对照 [v2.2.9](https://github.com/SuperNG6/aria2b/tree/15b13b4)
+2026-12-29 确定 · 主分支 `master` · 历史对照 [v2.2.9](https://github.com/SuperNG6/aria2b/tree/15b13b4)
 
 ## 1. 目标与边界
 
@@ -60,7 +60,7 @@ v3.0.0 是底层架构重构。正式版本为 3.0.0，开发时可用 3.0.0-alp
 | linux/arm64 | aarch64-unknown-linux-musl | aria2b-linux-arm64 |
 | linux/arm/v7 | armv7-unknown-linux-musleabihf | aria2b-linux-armv7 |
 
-随附同名 SHA-256 校验文件、项目许可证与依赖声明。每个平台实际执行版本、帮助及目标测试，注明原生或 QEMU。普通推送与 PR 只检查并上传 CI 产物。标签和 GitHub Release 需单独授权，当前分支不得合并 master 或发布。旧下载入口尚未迁移时禁止把 v3 设为 latest。
+随附同名 SHA-256 校验文件、项目许可证与依赖声明。每个平台实际执行版本、帮助及目标测试，注明原生或 QEMU。普通推送与 PR 只检查并上传 CI 产物。主分支维护 Rust v3。标签和 GitHub Release 需单独授权，v3 标签只创建草稿。旧版脚本固定从 v2.2.9 获取。
 
 ## 6. 验收与决策
 

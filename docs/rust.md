@@ -1,6 +1,6 @@
 # 构建、部署与回滚
 
-适用于 [v3.0.0](https://github.com/SuperNG6/aria2b/releases/tag/v3.0.0)。此分支不向 docker-aria2 仓库写入变更。下载名由架构决定，旧 `releases/latest/download/aria2b` 是 v2 脚本入口，不可直接替换成某个架构的 ELF。
+适用于 [v3.0.0](https://github.com/SuperNG6/aria2b/releases/tag/v3.0.0)。`master` 使用 Rust 版，下载文件名取决于 CPU 架构。需回退到 Node.js 版时使用 [v2.2.9](https://github.com/SuperNG6/aria2b/releases/tag/v2.2.9) 的 `aria2b` 脚本。
 
 ## 构建
 
@@ -65,7 +65,7 @@ docker buildx build --platform linux/amd64 --build-context artifacts=./dist \
   -f docker/Dockerfile.aria2 --load -t local/aria2b:s6v3 .
 ```
 
-[服务入口](../docker/aria2b.run) 保留 A2B 和 A2B_DISABLE_LOG。下游 `30-config` 将 PORT 写入 `rpc-listen-port`，Rust 统一读取端口和 `rpc-secure`。与 aria2c 一致，只有非空 SECRET 才通过 ARIA2B_RPC_SECRET 覆盖配置文件。独立运行时，显式设置 `ARIA2B_RPC_SECRET=` 仍会传空密钥。启动时无需 curl 探测，RPC 未就绪由程序自动恢复。下游正式集成时直接从 a2b 变体的安装列表移除 nodejs，以免将旧运行时保留在基础镜像层。按 TARGETARCH、TARGETVARIANT 选择受信任的固定版本文件和摘要，未知架构构建失败。standard 变体保持不变。更新下游的构建版本戳、Compose 示例、启动说明和断言。保持旧 v2 镜像可用，待下游迁移完成再评估 GitHub latest。
+[服务入口](../docker/aria2b.run) 保留 A2B 和 A2B_DISABLE_LOG。下游 `30-config` 将 PORT 写入 `rpc-listen-port`，Rust 统一读取端口和 `rpc-secure`。与 aria2c 一致，只有非空 SECRET 才通过 ARIA2B_RPC_SECRET 覆盖配置文件。独立运行时，显式设置 `ARIA2B_RPC_SECRET=` 仍会传空密钥。启动时无需 curl 探测，RPC 未就绪由程序自动恢复。下游正式集成时直接从 a2b 变体的安装列表移除 nodejs，以免将旧运行时保留在基础镜像层。按 TARGETARCH、TARGETVARIANT 选择受信任的固定版本文件和摘要，未知架构构建失败。standard 变体保持不变。更新下游的构建版本戳、Compose 示例、启动说明和断言。保留原有 v2 镜像供回滚。
 
 ### 验收与回滚
 
@@ -153,4 +153,4 @@ sh test/rust/s6.sh "$ARIA2B_TEST_BIN"
 
 ## CI 与发布边界
 
-[CI](../.github/workflows/ci.yml) 检查 Rust、Shell 和 Python，构建三个架构并上传独立产物。手动选择 extended 可在隔离容器中执行真实测试，需要 runner 内核支持 ipset 与 xt_set。[发布工作流](../.github/workflows/release.yml) 仅响应 v3 标签，复用完整检查并校验标签、Cargo 版本、CHANGELOG、三套文件和摘要。只创建非 latest 草稿，需人工审核后才可公开。推送到 rust 分支只会触发 CI。发布 v3 时保留 v2 的 latest 下载入口。
+[CI](../.github/workflows/ci.yml) 检查 Rust、Shell 和 Python，构建三个架构并上传独立产物。手动选择 extended 可在隔离容器中执行真实测试，需要 runner 内核支持 ipset 与 xt_set。[发布工作流](../.github/workflows/release.yml) 仅响应 v3 标签，复用完整检查并校验标签、Cargo 版本、CHANGELOG、三套文件和摘要。只创建非 latest 草稿，需人工审核后才可公开。推送到 `master` 或 `rust` 分支只会触发 CI。

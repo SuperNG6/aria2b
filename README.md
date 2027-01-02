@@ -18,7 +18,7 @@ aria2b 通过 aria2 的 JSON-RPC 查看 BT Peer，将命中规则的 IP 写入�
 | linux/arm64 | `aria2b-linux-arm64` |
 | linux/arm/v7，硬浮点 | `aria2b-linux-armv7` |
 
-用 `uname -m` 确认架构，从 [v3.0.0 发布页](https://github.com/SuperNG6/aria2b/releases/tag/v3.0.0) 下载对应文件和同名 `.sha256`，也可[自行构建](docs/rust.md#构建)。旧版 `latest/download/aria2b` 仍提供 v2 脚本。以下以 amd64 为例，停止旧服务后运行。
+用 `uname -m` 确认架构，从 [v3.0.0 发布页](https://github.com/SuperNG6/aria2b/releases/tag/v3.0.0) 下载对应文件和同名 `.sha256`，也可[自行构建](docs/rust.md#构建)。仍使用 Node.js 的用户请从 [v2.2.9 发布页](https://github.com/SuperNG6/aria2b/releases/tag/v2.2.9) 下载 `aria2b`。以下以 amd64 为例，停止旧服务后运行。
 
 ```sh
 cd dist
